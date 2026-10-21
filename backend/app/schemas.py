@@ -224,7 +224,7 @@ class AdminSchedulePreviewOut(BaseModel):
 
 class AdminScheduleImportIn(BaseModel):
     rows: list[AdminScheduleRow] = Field(..., min_length=1, max_length=2000)
-    user_ids: list[int] = Field(default_factory=list)
+    user_ids: list[int] = Field(default_factory=list, max_length=200)
     include_self: bool = False
     all_users: bool = False
     skip_duplicates: bool = True
@@ -780,3 +780,26 @@ class ObsidianNoteOut(BaseModel):
     title: str
     content_html: str
     updated_at: datetime
+
+
+class ObsidianDistributeTargetOut(BaseModel):
+    user_id: int
+    name: str
+    email: str
+    status: str
+
+
+class ObsidianDistributeIn(BaseModel):
+    path: str = Field(min_length=1, max_length=500)
+    user_ids: list[int] = Field(default_factory=list, max_length=200)
+    user_id: Optional[int] = None
+    target_path: Optional[str] = Field(default=None, max_length=500)
+
+
+class ObsidianDistributeOut(BaseModel):
+    ok: bool
+    count: int
+    path: str
+    dest_path: str
+    targets: list[ObsidianDistributeTargetOut]
+    message: str

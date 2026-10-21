@@ -149,7 +149,7 @@ export default function App() {
           {view === 'today' && <TodayView date={date} onChangeDate={setDate} />}
           {view === 'weiyang' && <WeiyangView />}
           {view === 'memory' && <MemoryView />}
-          {view === 'notes' && <NotesView />}
+          {view === 'notes' && <NotesView isAdmin={user?.is_admin ?? false} />}
           {view === 'calendar' && (
             <CalendarView
               onOpenDay={(d) => {

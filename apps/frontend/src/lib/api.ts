@@ -26,6 +26,8 @@ import type {
   ObsidianNote,
   ObsidianNoteListItem,
   ObsidianSettings,
+  ObsidianDistributePayload,
+  ObsidianDistributeResult,
   ParseTimetableResult,
   PeriodTime,
   Plan,
@@ -251,6 +253,12 @@ export const api = {
   },
   fetchObsidianNote(path: string) {
     return request<ObsidianNote>(`/obsidian/notes/content${qs({ path })}`)
+  },
+  distributeObsidianNote(payload: ObsidianDistributePayload) {
+    return request<ObsidianDistributeResult>('/obsidian/notes/distribute', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
   },
   updateUser(id: number, payload: AdminUserUpdate) {
     return request<AdminUser>(`/admin/users/${id}`, { method: 'PATCH', body: JSON.stringify(payload) })

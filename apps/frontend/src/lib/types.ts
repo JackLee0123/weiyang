@@ -457,3 +457,27 @@ export interface ObsidianNote {
   content_html: string
   updated_at: string
 }
+
+
+export interface ObsidianDistributePayload {
+  path: string
+  user_ids?: number[]
+  user_id?: number
+  target_path?: string
+}
+
+export interface ObsidianDistributeTarget {
+  user_id: number
+  name: string
+  email: string
+  status: 'created' | 'updated'
+}
+
+export interface ObsidianDistributeResult {
+  ok: boolean
+  count: number
+  path: string
+  dest_path: string
+  targets: ObsidianDistributeTarget[]
+  message: string
+}

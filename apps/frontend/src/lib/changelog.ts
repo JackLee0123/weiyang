@@ -12,7 +12,7 @@ export interface ChangelogEntry {
   items: ChangelogItem[]
 }
 
-export const CURRENT_VERSION = 'v1.0.1'
+export const CURRENT_VERSION = 'v1.0.2'
 
 export const CHANGELOG_KIND_META: Record<ChangelogKind, { label: string; className: string }> = {
   feature: { label: '新增', className: 'text-teal-700 dark:text-teal-300' },
@@ -22,6 +22,21 @@ export const CHANGELOG_KIND_META: Record<ChangelogKind, { label: string; classNa
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: 'v1.0.2',
+    date: '2026-10-21',
+    title: '笔记支持管理员分发给指定用户',
+    items: [
+      {
+        kind: 'feature',
+        text: '管理员在笔记页面可点击「分发笔记」，搜索并指定某个用户（或多个用户）进行分发，支持自定义存放路径；目标用户将在其笔记页面无缝查看该富文本笔记',
+      },
+      {
+        kind: 'notice',
+        text: '分发仅限管理员权限操作；若目标用户已有同名路径笔记，分发将自动更新为其最新内容',
+      },
+    ],
+  },
   {
     version: 'v1.0.1',
     date: '2026-10-13',

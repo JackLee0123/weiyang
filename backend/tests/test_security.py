@@ -90,3 +90,13 @@ def test_login_requires_valid_captcha(client):
 def test_forgot_password_requires_valid_captcha(client):
     payload = {"email": "someone@example.com", "captcha_token": "not-a-real-token"}
     assert client.post("/api/auth/forgot-password", json=payload).status_code == 400
+
+
+def test_http_security_headers_present(client):
+    res = client.get("/api/health")
+    assert res.status_code == 200
+    assert res.headers["X-Content-Type-Options"] == "nosniff"
+    assert res.headers["X-Frame-Options"] == "SAMEORIGIN"
+    assert res.headers["X-XSS-Protection"] == "1; mode=block"
+    assert res.headers["Referrer-Policy"] == "strict-origin-when-cross-origin"
+    assert "camera=()" in res.headers["Permissions-Policy"]
