@@ -46,7 +46,15 @@ import type {
   SendCodeResult,
   StatsOverview,
   TimetableSettings,
+  VocabularyAnalytics,
+  VocabularyDistributePayload,
+  VocabularyDistributeResult,
+  VocabularyStats,
+  VocabularyWord,
+  VocabularyWordPayload,
   WiseduCaptcha,
+  WordDocParseResult,
+  WordFormItem,
 } from './types'
 import { clearAuth, getToken } from './auth'
 
@@ -362,5 +370,105 @@ export const api = {
   },
   updatePushSchedule(payload: PushSchedulePayload) {
     return request<PushSchedule>('/push/schedule', { method: 'PUT', body: JSON.stringify(payload) })
+  },
+
+  // ── 背单词（Vocabulary） ───────────────────────────────────────────
+  listWords(params: {
+    category?: string
+    mastered?: boolean
+    due_today?: boolean
+    mistakes_only?: boolean
+    q?: string
+  } = {}) {
+    const p: Record<string, string | number | undefined> = {
+      category: params.category,
+      mastered: params.mastered !== undefined ? (params.mastered ? 'true' : 'false') : undefined,
+      due_today: params.due_today ? 'true' : undefined,
+      mistakes_only: params.mistakes_only ? 'true' : undefined,
+      q: params.q,
+    }
+    return request<VocabularyWord[]>(`/vocabulary${qs(p)}`)
+  },
+  getWordStats() {
+    return request<VocabularyStats>('/vocabulary/stats')
+  },
+  getWordAnalytics() {
+    return request<VocabularyAnalytics>('/vocabulary/analytics')
+  },
+  getWord(id: number) {
+    return request<VocabularyWord>(`/vocabulary/${id}`)
+  },
+  createWord(payload: VocabularyWordPayload) {
+    return request<VocabularyWord>('/vocabulary', { method: 'POST', body: JSON.stringify(payload) })
+  },
+  createWordsBatch(words: VocabularyWordPayload[]) {
+    return request<VocabularyWord[]>('/vocabulary/batch', { method: 'POST', body: JSON.stringify({ words }) })
+  },
+  updateWord(id: number, payload: Partial<VocabularyWordPayload>) {
+    return request<VocabularyWord>(`/vocabulary/${id}`, { method: 'PATCH', body: JSON.stringify(payload) })
+  },
+  toggleWordMastered(id: number, mastered: boolean) {
+    return request<VocabularyWord>(`/vocabulary/${id}/mastered`, {
+      method: 'PATCH',
+      body: JSON.stringify({ mastered }),
+    })
+  },
+  deleteWord(id: number) {
+    return request<void>(`/vocabulary/${id}`, { method: 'DELETE' })
+  },
+  batchDeleteWords(word_ids: number[]) {
+    return request<{ deleted: number }>('/vocabulary/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ word_ids }),
+    })
+  },
+  batchSetWordsMastered(word_ids: number[], mastered: boolean) {
+    return request<{ updated: number; mastered: boolean }>('/vocabulary/batch-mastered', {
+      method: 'POST',
+      body: JSON.stringify({ word_ids, mastered }),
+    })
+  },
+  submitWordReview(word_id: number, result: 'remembered' | 'fuzzy' | 'forgotten' | 'correct' | 'wrong') {
+    return request<VocabularyWord>('/vocabulary/review', {
+      method: 'POST',
+      body: JSON.stringify({ word_id, result }),
+    })
+  },
+  parseWordDoc(file?: File | null, text?: string, category?: string) {
+    const form = new FormData()
+    if (file) form.append('file', file)
+    if (text) form.append('text', text)
+    if (category) form.append('category', category)
+    return request<WordDocParseResult>('/vocabulary/parse-word-doc', {
+      method: 'POST',
+      body: form,
+    })
+  },
+  lookupDict(word: string) {
+    return request<{
+      word: string
+      phonetic: string | null
+      translation: string
+      definition_en: string | null
+      example_en: string | null
+      example_zh: string | null
+      word_forms: WordFormItem[] | null
+    }>(`/vocabulary/dict-lookup?word=${encodeURIComponent(word)}`)
+  },
+  autoEnrichWord(id: number) {
+    return request<VocabularyWord>(`/vocabulary/${id}/auto-enrich`, {
+      method: 'POST',
+    })
+  },
+  batchAutoEnrich() {
+    return request<{ updated: number }>('/vocabulary/batch-auto-enrich', {
+      method: 'POST',
+    })
+  },
+  distributeWords(payload: VocabularyDistributePayload) {
+    return request<VocabularyDistributeResult>('/vocabulary/distribute', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
   },
 }

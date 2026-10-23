@@ -12,7 +12,7 @@ export interface ChangelogEntry {
   items: ChangelogItem[]
 }
 
-export const CURRENT_VERSION = 'v1.0.2'
+export const CURRENT_VERSION = 'v1.0.3'
 
 export const CHANGELOG_KIND_META: Record<ChangelogKind, { label: string; className: string }> = {
   feature: { label: '新增', className: 'text-teal-700 dark:text-teal-300' },
@@ -22,6 +22,29 @@ export const CHANGELOG_KIND_META: Record<ChangelogKind, { label: string; classNa
 }
 
 export const CHANGELOG: ChangelogEntry[] = [
+  {
+    version: 'v1.0.3',
+    date: '2026-10-23',
+    title: '背单词与艾宾浩斯记忆曲线',
+    items: [
+      {
+        kind: 'feature',
+        text: '新增「背单词」页：支持生词录入、批量导入、分类筛选、掌握状态管理，以及按复习计划进行的智能测验',
+      },
+      {
+        kind: 'feature',
+        text: '新增词汇学习分析：展示记忆阶段分布、留存率、累计词汇趋势、复习安排与学习热力图，并可筛选各阶段词汇',
+      },
+      {
+        kind: 'feature',
+        text: '支持从 Word 富文本中识别高亮生词，补齐音标、英文释义、词形变化和例句，减少逐条整理的工作量',
+      },
+      {
+        kind: 'feature',
+        text: '管理员可按分类或日期把词汇分发给指定用户，并在重复词汇出现时选择跳过或更新',
+      },
+    ],
+  },
   {
     version: 'v1.0.2',
     date: '2026-10-21',

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import json
 from typing import Optional
 
 from sqlalchemy import func, or_, select
@@ -1004,3 +1005,543 @@ def announcement_read_count(db: Session, announcement_id: int) -> int:
 
 def count_users(db: Session) -> int:
     return int(db.scalar(select(func.count()).select_from(models.User)) or 0)
+
+
+# ── 背单词（Vocabulary） ──────────────────────────────────────────────
+
+EBBINGHAUS_INTERVALS_DAYS = [1, 2, 4, 7, 15, 30]
+
+
+def list_vocabulary_words(
+    db: Session,
+    user_id: int,
+    *,
+    category: Optional[str] = None,
+    mastered: Optional[bool] = None,
+    due_today: bool = False,
+    mistakes_only: bool = False,
+    q: Optional[str] = None,
+) -> list[models.VocabularyWord]:
+    stmt = select(models.VocabularyWord).where(models.VocabularyWord.user_id == user_id)
+    if category:
+        stmt = stmt.where(models.VocabularyWord.category == category)
+    if mastered is not None:
+        stmt = stmt.where(models.VocabularyWord.mastered == mastered)
+    if mistakes_only:
+        stmt = stmt.where(models.VocabularyWord.mistake_count > 0)
+    if due_today:
+        now = now_utc()
+        stmt = stmt.where(
+            models.VocabularyWord.mastered.is_(False),
+            or_(models.VocabularyWord.next_review_at.is_(None), models.VocabularyWord.next_review_at <= now),
+        )
+    if q:
+        pattern = f"%{q.strip()}%"
+        stmt = stmt.where(
+            or_(
+                models.VocabularyWord.word.ilike(pattern),
+                models.VocabularyWord.translation.ilike(pattern),
+                models.VocabularyWord.example_en.ilike(pattern),
+                models.VocabularyWord.example_zh.ilike(pattern),
+            )
+        )
+    stmt = stmt.order_by(models.VocabularyWord.created_at.desc(), models.VocabularyWord.id.desc())
+    return list(db.scalars(stmt).all())
+
+
+def get_vocabulary_word(db: Session, user_id: int, word_id: int) -> Optional[models.VocabularyWord]:
+    return db.scalar(
+        select(models.VocabularyWord).where(
+            models.VocabularyWord.user_id == user_id, models.VocabularyWord.id == word_id
+        )
+    )
+
+
+def _serialize_vocab_payload(d: dict) -> dict:
+    if "word_forms" in d and d["word_forms"] is not None and not isinstance(d["word_forms"], str):
+        items = [item.model_dump() if hasattr(item, "model_dump") else item for item in d["word_forms"]]
+        d["word_forms"] = json.dumps(items, ensure_ascii=False)
+    return d
+
+
+def create_vocabulary_word(db: Session, user_id: int, data: schemas.VocabularyWordCreate) -> models.VocabularyWord:
+    payload = _serialize_vocab_payload(data.model_dump())
+    item = models.VocabularyWord(user_id=user_id, **payload)
+    db.add(item)
+    db.commit()
+    db.refresh(item)
+    return item
+
+
+def create_vocabulary_words_batch(
+    db: Session, user_id: int, words_data: list[schemas.VocabularyWordCreate]
+) -> list[models.VocabularyWord]:
+    created = []
+    for d in words_data:
+        payload = _serialize_vocab_payload(d.model_dump())
+        item = models.VocabularyWord(user_id=user_id, **payload)
+        db.add(item)
+        created.append(item)
+    db.commit()
+    for item in created:
+        db.refresh(item)
+    return created
+
+
+def update_vocabulary_word(
+    db: Session, word: models.VocabularyWord, data: schemas.VocabularyWordUpdate
+) -> models.VocabularyWord:
+    payload = _serialize_vocab_payload(data.model_dump(exclude_unset=True))
+    for key, value in payload.items():
+        setattr(word, key, value)
+    word.updated_at = now_utc()
+    db.commit()
+    db.refresh(word)
+    return word
+
+
+def delete_vocabulary_word(db: Session, word: models.VocabularyWord) -> None:
+    db.delete(word)
+    db.commit()
+
+
+def batch_delete_vocabulary_words(db: Session, user_id: int, word_ids: list[int]) -> int:
+    if not word_ids:
+        return 0
+    stmt = select(models.VocabularyWord).where(
+        models.VocabularyWord.user_id == user_id, models.VocabularyWord.id.in_(word_ids)
+    )
+    items = list(db.scalars(stmt).all())
+    count = len(items)
+    for item in items:
+        db.delete(item)
+    db.commit()
+    return count
+
+
+def batch_set_vocabulary_mastered(db: Session, user_id: int, word_ids: list[int], mastered: bool) -> int:
+    if not word_ids:
+        return 0
+    stmt = select(models.VocabularyWord).where(
+        models.VocabularyWord.user_id == user_id, models.VocabularyWord.id.in_(word_ids)
+    )
+    items = list(db.scalars(stmt).all())
+    count = len(items)
+    now = now_utc()
+    for item in items:
+        item.mastered = mastered
+        if mastered:
+            item.mastery_level = max(item.mastery_level, 5)
+        else:
+            if item.mastery_level >= 5:
+                item.mastery_level = 4
+        item.updated_at = now
+    db.commit()
+    return count
+
+
+def record_vocabulary_review(
+    db: Session, user_id: int, word_id: int, result: str
+) -> Optional[models.VocabularyWord]:
+    word = get_vocabulary_word(db, user_id, word_id)
+    if not word:
+        return None
+
+    now = now_utc()
+    word.review_count += 1
+    word.last_reviewed_at = now
+
+    if result in ("correct", "remembered"):
+        word.mastery_level = min(5, word.mastery_level + 1)
+        if word.mastery_level >= 5:
+            word.mastered = True
+        interval_idx = min(word.mastery_level, len(EBBINGHAUS_INTERVALS_DAYS) - 1)
+        interval_days = EBBINGHAUS_INTERVALS_DAYS[interval_idx]
+        word.next_review_at = now + timedelta(days=interval_days)
+    elif result == "fuzzy":
+        word.next_review_at = now + timedelta(days=1)
+    else:  # wrong / forgotten
+        word.mastery_level = max(0, word.mastery_level - 1)
+        word.mistake_count += 1
+        word.mastered = False
+        word.next_review_at = now + timedelta(days=1)
+
+    word.updated_at = now
+    db.commit()
+    db.refresh(word)
+    return word
+
+
+def get_vocabulary_stats(db: Session, user_id: int) -> schemas.VocabularyStatsOut:
+    stmt = select(models.VocabularyWord).where(models.VocabularyWord.user_id == user_id)
+    all_words = list(db.scalars(stmt).all())
+    now = now_utc()
+
+    total_count = len(all_words)
+    mastered_count = sum(1 for w in all_words if w.mastered)
+    learning_count = total_count - mastered_count
+    due_today_count = sum(
+        1 for w in all_words if not w.mastered and (w.next_review_at is None or w.next_review_at <= now)
+    )
+    mistake_count = sum(1 for w in all_words if w.mistake_count > 0)
+
+    categories = sorted(list({w.category for w in all_words if w.category}))
+    if not categories:
+        categories = ["默认"]
+
+    return schemas.VocabularyStatsOut(
+        total_count=total_count,
+        mastered_count=mastered_count,
+        learning_count=learning_count,
+        due_today_count=due_today_count,
+        mistake_count=mistake_count,
+        categories=categories,
+    )
+
+
+def get_vocabulary_analytics(db: Session, user_id: int) -> schemas.VocabularyAnalyticsOut:
+    """计算背单词量、坚持打卡天数、艾宾浩斯遗忘阶段与抗遗忘记忆曲线分析数据。"""
+    stmt = select(models.VocabularyWord).where(models.VocabularyWord.user_id == user_id)
+    all_words = list(db.scalars(stmt).all())
+    now = now_utc()
+    today = (now + timedelta(hours=8)).date()
+
+    total_words = len(all_words)
+    mastered_words = sum(1 for w in all_words if w.mastered)
+    learning_words = total_words - mastered_words
+    due_today_words = sum(
+        1 for w in all_words if not w.mastered and (w.next_review_at is None or w.next_review_at <= now)
+    )
+
+    # 1. 活跃天数与连续坚持打卡天数计算 (Streak)
+    active_days_map: dict[str, int] = {}
+    for w in all_words:
+        if w.created_at:
+            c_date = (w.created_at + timedelta(hours=8)).strftime("%Y-%m-%d")
+            active_days_map[c_date] = active_days_map.get(c_date, 0) + 1
+        if w.last_reviewed_at:
+            r_date = (w.last_reviewed_at + timedelta(hours=8)).strftime("%Y-%m-%d")
+            active_days_map[r_date] = active_days_map.get(r_date, 0) + 1
+
+    # 补充通用计划记录足迹
+    rec_dates = db.scalars(select(models.Record.date).where(models.Record.user_id == user_id)).all()
+    for rd in rec_dates:
+        if rd:
+            active_days_map[rd] = active_days_map.get(rd, 0) + 1
+
+    today_str = today.strftime("%Y-%m-%d")
+    today_learned_count = active_days_map.get(today_str, 0)
+
+    # 连续打卡天数
+    streak_days = 0
+    check_day = today
+    if today_str not in active_days_map:
+        check_day = today - timedelta(days=1)
+    while check_day.strftime("%Y-%m-%d") in active_days_map:
+        streak_days += 1
+        check_day -= timedelta(days=1)
+
+    total_active_days = max(len(active_days_map), 1 if total_words > 0 else 0)
+    if streak_days == 0 and total_words > 0:
+        streak_days = 1
+
+    # 2. 艾宾浩斯 7 阶段分布与记忆留存率 (6 个复习节点 + 1 个永久记忆)
+    stage_defs = [
+        (0, "阶段 0 · 初记新学", "刚收录，遗忘风险最高（建议20分钟~当天首轮复习）", 35.0),
+        (1, "阶段 1 · 24h首轮稳固", "第1天节点，阻断66%艾宾浩斯急剧遗忘", 58.0),
+        (2, "阶段 2 · 48h深化巩固", "第2天节点，神经突触强化，由浅层入中层", 72.0),
+        (3, "阶段 3 · 4天周期稳固", "第4天节点，抗干扰度大幅提升", 82.0),
+        (4, "阶段 4 · 7天中期长效", "第7天节点，进入一周中期稳固记忆区", 89.0),
+        (5, "阶段 5 · 15天深度强化", "第15天节点，接近深度半永久记忆", 95.0),
+        (6, "阶段 6 · 30天+ 永久牢固", "长期长效牢固记忆，已熟练掌握", 99.0),
+    ]
+
+    stage_buckets: dict[int, list[str]] = {i: [] for i in range(7)}
+    for w in all_words:
+        if w.mastered:
+            lvl = 6
+        else:
+            lvl = min(max(w.mastery_level, 0), 5)
+        stage_buckets[lvl].append(w.word)
+
+    ebbinghaus_stages: list[schemas.EbbinghausStageItem] = []
+    weighted_retention_sum = 0.0
+    for s_idx, s_name, s_desc, s_ret in stage_defs:
+        s_words = stage_buckets[s_idx]
+        s_count = len(s_words)
+        s_pct = round((s_count / total_words * 100), 1) if total_words > 0 else 0.0
+        weighted_retention_sum += s_ret * s_count
+        ebbinghaus_stages.append(
+            schemas.EbbinghausStageItem(
+                stage=s_idx,
+                name=s_name,
+                interval_desc=s_desc,
+                count=s_count,
+                percentage=s_pct,
+                retention_estimate=s_ret,
+                sample_words=s_words[:6],
+            )
+        )
+
+    retention_rate_avg = round(weighted_retention_sum / total_words, 1) if total_words > 0 else 100.0
+
+    # 记忆健康度评分 (0-100)
+    overdue_penalty = min(25, due_today_words * 2)
+    streak_bonus = min(10, streak_days * 2)
+    memory_health_score = int(max(10, min(100, retention_rate_avg - overdue_penalty + streak_bonus)))
+
+    # 3. 过去 14 天背词与复习趋势图
+    daily_trends: list[schemas.DailyTrendItem] = []
+    new_by_date: dict[str, int] = {}
+    rev_by_date: dict[str, int] = {}
+    for w in all_words:
+        if w.created_at:
+            c_d = (w.created_at + timedelta(hours=8)).strftime("%Y-%m-%d")
+            new_by_date[c_d] = new_by_date.get(c_d, 0) + 1
+        if w.last_reviewed_at:
+            r_d = (w.last_reviewed_at + timedelta(hours=8)).strftime("%Y-%m-%d")
+            rev_by_date[r_d] = rev_by_date.get(r_d, 0) + 1
+
+    running_cum = 0
+    start_14 = today - timedelta(days=13)
+    start_14_str = start_14.strftime("%Y-%m-%d")
+    for w in all_words:
+        if w.created_at:
+            c_d = (w.created_at + timedelta(hours=8)).strftime("%Y-%m-%d")
+            if c_d < start_14_str:
+                running_cum += 1
+
+    weekday_names = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+    for i in range(14):
+        curr_d = start_14 + timedelta(days=i)
+        curr_d_str = curr_d.strftime("%Y-%m-%d")
+        n_count = new_by_date.get(curr_d_str, 0)
+        r_count = rev_by_date.get(curr_d_str, 0)
+        running_cum += n_count
+        label = f"{curr_d.month}/{curr_d.day}"
+        daily_trends.append(
+            schemas.DailyTrendItem(
+                date=curr_d_str,
+                day_label=label,
+                new_words=n_count,
+                reviewed_words=r_count,
+                cumulative_words=running_cum,
+            )
+        )
+
+    # 4. 未来 7 天艾宾浩斯复习预测 (Upcoming Reviews)
+    upcoming_reviews: list[schemas.UpcomingReviewItem] = []
+    due_forecast_map: dict[str, int] = {}
+    for w in all_words:
+        if w.mastered:
+            continue
+        if w.next_review_at is None or w.next_review_at <= now:
+            due_forecast_map[today_str] = due_forecast_map.get(today_str, 0) + 1
+        else:
+            nr_date = (w.next_review_at + timedelta(hours=8)).strftime("%Y-%m-%d")
+            due_forecast_map[nr_date] = due_forecast_map.get(nr_date, 0) + 1
+
+    day_name_labels = ["今天", "明天", "后天"]
+    for i in range(7):
+        target_d = today + timedelta(days=i)
+        target_d_str = target_d.strftime("%Y-%m-%d")
+        if i < len(day_name_labels):
+            name_lbl = day_name_labels[i]
+        else:
+            name_lbl = weekday_names[target_d.weekday()]
+        upcoming_reviews.append(
+            schemas.UpcomingReviewItem(
+                date=target_d_str,
+                day_name=f"{name_lbl} ({target_d.month}/{target_d.day})",
+                count=due_forecast_map.get(target_d_str, 0),
+                is_today=(i == 0),
+            )
+        )
+
+    # 5. 过去 60 天打卡热力图数据 (Activity Heatmap)
+    activity_heatmap: list[schemas.ActivityHeatmapDay] = []
+    start_60 = today - timedelta(days=59)
+    for i in range(60):
+        h_d = start_60 + timedelta(days=i)
+        h_d_str = h_d.strftime("%Y-%m-%d")
+        act_count = active_days_map.get(h_d_str, 0)
+        if act_count == 0:
+            lvl = 0
+        elif act_count <= 2:
+            lvl = 1
+        elif act_count <= 5:
+            lvl = 2
+        elif act_count <= 10:
+            lvl = 3
+        else:
+            lvl = 4
+        activity_heatmap.append(
+            schemas.ActivityHeatmapDay(
+                date=h_d_str,
+                count=act_count,
+                level=lvl,
+            )
+        )
+
+    return schemas.VocabularyAnalyticsOut(
+        streak_days=streak_days,
+        total_active_days=total_active_days,
+        total_words=total_words,
+        mastered_words=mastered_words,
+        learning_words=learning_words,
+        due_today_words=due_today_words,
+        today_learned_count=today_learned_count,
+        memory_health_score=memory_health_score,
+        retention_rate_avg=retention_rate_avg,
+        daily_trends=daily_trends,
+        ebbinghaus_stages=ebbinghaus_stages,
+        upcoming_reviews=upcoming_reviews,
+        activity_heatmap=activity_heatmap,
+    )
+
+
+def distribute_vocabulary_words(
+    db: Session,
+    admin_user_id: int,
+    target_user_ids: list[int],
+    word_ids: Optional[list[int]] = None,
+    date_filter: Optional[str] = None,
+    date_filters: Optional[list[str]] = None,
+    category_filter: Optional[str] = None,
+    target_category: Optional[str] = None,
+    overwrite_existing: bool = False,
+) -> schemas.VocabularyDistributeOut:
+    """管理员将单词词库（按指定词、按录入日期或按分类词库）批量分发给其他指定用户。"""
+    query = db.query(models.VocabularyWord).filter(models.VocabularyWord.user_id == admin_user_id)
+    if word_ids:
+        query = query.filter(models.VocabularyWord.id.in_(word_ids))
+    else:
+        if date_filter and date_filter.strip():
+            d_str = date_filter.strip()
+            try:
+                d_obj = datetime.strptime(d_str, "%Y-%m-%d")
+                start_utc = d_obj - timedelta(hours=8)
+                end_utc = start_utc + timedelta(days=1) - timedelta(microseconds=1)
+                query = query.filter(
+                    or_(
+                        models.VocabularyWord.created_at.between(start_utc, end_utc),
+                        func.date(models.VocabularyWord.created_at) == d_str,
+                    )
+                )
+            except Exception:
+                query = query.filter(func.date(models.VocabularyWord.created_at) == d_str)
+        elif date_filters:
+            cleaned_dates = [d.strip() for d in date_filters if d and d.strip()]
+            if cleaned_dates:
+                query = query.filter(func.date(models.VocabularyWord.created_at).in_(cleaned_dates))
+        if category_filter and category_filter != "all":
+            query = query.filter(models.VocabularyWord.category == category_filter)
+
+    source_words = query.order_by(models.VocabularyWord.id.asc()).all()
+    if not source_words:
+        raise ValueError("未找到任何要分发的生词，请检查选择的单词、日期或分类")
+
+    targets_out: list[schemas.VocabularyDistributeTargetOut] = []
+    total_created = 0
+    total_updated = 0
+    total_skipped = 0
+    now = now_utc()
+
+    for uid in target_user_ids:
+        user = get_user(db, uid)
+        if not user or not user.is_active:
+            continue
+
+        # 查询目标用户现有所有单词（不区分大小写与空白字符匹配）
+        existing_words = (
+            db.query(models.VocabularyWord)
+            .filter(models.VocabularyWord.user_id == user.id)
+            .all()
+        )
+        existing_map: dict[str, models.VocabularyWord] = {
+            w.word.strip().lower(): w for w in existing_words
+        }
+
+        user_created = 0
+        user_updated = 0
+        user_skipped = 0
+
+        for sw in source_words:
+            norm_word = sw.word.strip().lower()
+            dest_cat = target_category.strip() if target_category and target_category.strip() else sw.category
+
+            if norm_word in existing_map:
+                if overwrite_existing:
+                    ew = existing_map[norm_word]
+                    ew.phonetic = sw.phonetic or ew.phonetic
+                    ew.translation = sw.translation or ew.translation
+                    ew.definition_en = sw.definition_en or ew.definition_en
+                    ew.example_en = sw.example_en or ew.example_en
+                    ew.example_zh = sw.example_zh or ew.example_zh
+                    ew.word_forms = sw.word_forms if sw.word_forms is not None else ew.word_forms
+                    ew.mnemonic = sw.mnemonic or ew.mnemonic
+                    ew.category = dest_cat
+                    ew.updated_at = now
+                    user_updated += 1
+                else:
+                    user_skipped += 1
+            else:
+                new_word = models.VocabularyWord(
+                    user_id=user.id,
+                    word=sw.word.strip(),
+                    phonetic=sw.phonetic,
+                    translation=sw.translation,
+                    definition_en=sw.definition_en,
+                    example_en=sw.example_en,
+                    example_zh=sw.example_zh,
+                    word_forms=sw.word_forms,
+                    category=dest_cat,
+                    mnemonic=sw.mnemonic,
+                    mastered=False,
+                    mastery_level=0,
+                    review_count=0,
+                    mistake_count=0,
+                    next_review_at=now,
+                    created_at=now,
+                    updated_at=now,
+                )
+                db.add(new_word)
+                existing_map[norm_word] = new_word
+                user_created += 1
+
+        total_created += user_created
+        total_updated += user_updated
+        total_skipped += user_skipped
+
+        targets_out.append(
+            schemas.VocabularyDistributeTargetOut(
+                user_id=user.id,
+                name=user.name,
+                email=user.email,
+                created_count=user_created,
+                updated_count=user_updated,
+                skipped_count=user_skipped,
+            )
+        )
+
+    db.commit()
+
+    if not targets_out:
+        raise ValueError("未找到有效的分发目标用户（可能目标用户不存在或已被停用）")
+
+    target_names = "、".join([t.name for t in targets_out])
+    msg = (
+        f"成功将 {len(source_words)} 个单词分发给 {len(targets_out)} 位用户（{target_names}）："
+        f"新增 {total_created} 词，更新 {total_updated} 词，跳过已有 {total_skipped} 词"
+    )
+
+    return schemas.VocabularyDistributeOut(
+        ok=True,
+        source_words_count=len(source_words),
+        targets_count=len(targets_out),
+        total_created=total_created,
+        total_updated=total_updated,
+        total_skipped=total_skipped,
+        targets=targets_out,
+        message=msg,
+    )

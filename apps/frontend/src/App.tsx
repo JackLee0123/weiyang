@@ -13,6 +13,7 @@ import { TodayView } from './views/TodayView'
 import { WeiyangView } from './views/WeiyangView'
 import { MemoryView } from './views/MemoryView'
 import { NotesView } from './views/NotesView'
+import { WordsView } from './views/WordsView'
 import { CalendarView } from './views/CalendarView'
 import { HeatmapView } from './views/HeatmapView'
 import { ListView } from './views/ListView'
@@ -150,6 +151,7 @@ export default function App() {
           {view === 'weiyang' && <WeiyangView />}
           {view === 'memory' && <MemoryView />}
           {view === 'notes' && <NotesView isAdmin={user?.is_admin ?? false} />}
+          {view === 'words' && <WordsView isAdmin={user?.is_admin ?? false} />}
           {view === 'calendar' && (
             <CalendarView
               onOpenDay={(d) => {

@@ -33,6 +33,9 @@ class User(Base):
     push_schedule: Mapped[Optional["PushSchedule"]] = relationship(
         back_populates="user", cascade="all, delete-orphan", uselist=False
     )
+    vocabulary_words: Mapped[list["VocabularyWord"]] = relationship(
+        back_populates="user", cascade="all, delete-orphan"
+    )
 
 
 class AuthToken(Base):
@@ -336,3 +339,32 @@ class ObsidianSettings(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc, onupdate=now_utc, nullable=False)
 
     user: Mapped[User] = relationship()
+
+
+class VocabularyWord(Base):
+    """用户背单词生词本。支持自定义生词、勾选掌握状态与艾宾浩斯复习曲线。"""
+
+    __tablename__ = "vocabulary_words"
+    __table_args__ = {"mysql_charset": "utf8mb4"}
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False)
+    word: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
+    phonetic: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    translation: Mapped[str] = mapped_column(Text, nullable=False)
+    definition_en: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    word_forms: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    category: Mapped[str] = mapped_column(String(50), default="默认", server_default="默认", nullable=False)
+    example_en: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    example_zh: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    mnemonic: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    mastered: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
+    mastery_level: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    review_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    mistake_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0", nullable=False)
+    last_reviewed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    next_review_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc, onupdate=now_utc, nullable=False)
+
+    user: Mapped[User] = relationship(back_populates="vocabulary_words")

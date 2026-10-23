@@ -1,5 +1,5 @@
 // 未央 · Everlong PWA 离线外壳
-const CACHE = 'everlong-v1'
+const CACHE = 'everlong-v3'
 const SHELL = ['/', '/index.html', '/manifest.webmanifest']
 const ASSET = /^\/assets\//
 const ICON = /^\/icons\//

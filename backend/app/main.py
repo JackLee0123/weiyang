@@ -29,6 +29,7 @@ from .routers import (
     reports,
     stats,
     timetable,
+    vocabulary,
 )
 
 
@@ -120,6 +121,7 @@ for router in (
     devices.router,
     announcements.router,
     obsidian.router,
+    vocabulary.router,
 ):
     app.include_router(router)
 

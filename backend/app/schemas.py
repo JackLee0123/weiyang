@@ -1,5 +1,6 @@
 import base64
 from datetime import datetime
+import json
 import re
 from typing import Literal, Optional
 
@@ -802,4 +803,196 @@ class ObsidianDistributeOut(BaseModel):
     path: str
     dest_path: str
     targets: list[ObsidianDistributeTargetOut]
+    message: str
+
+
+# ── 背单词（Vocabulary） ──────────────────────────────────────────────
+
+
+class WordFormItem(BaseModel):
+    pos: str
+    word: str
+    tran: str
+
+
+class VocabularyWordBase(BaseModel):
+    word: str = Field(..., min_length=1, max_length=100)
+    phonetic: Optional[str] = Field(default=None, max_length=100)
+    translation: str = Field(..., min_length=1)
+    definition_en: Optional[str] = None
+    word_forms: Optional[list[WordFormItem]] = None
+    category: str = Field(default="默认", max_length=50)
+    example_en: Optional[str] = None
+    example_zh: Optional[str] = None
+    mnemonic: Optional[str] = None
+
+    @field_validator("word_forms", mode="before")
+    @classmethod
+    def _parse_word_forms(cls, v):
+        if isinstance(v, str):
+            try:
+                return json.loads(v)
+            except Exception:
+                return None
+        return v
+
+    @field_validator("word")
+    @classmethod
+    def _clean_word(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("单词不能为空")
+        return s
+
+    @field_validator("category")
+    @classmethod
+    def _clean_category(cls, v: str) -> str:
+        s = v.strip()
+        return s if s else "默认"
+
+
+class VocabularyWordCreate(VocabularyWordBase):
+    mastered: bool = False
+
+
+class VocabularyWordBatchCreate(BaseModel):
+    words: list[VocabularyWordCreate] = Field(..., min_length=1, max_length=500)
+
+
+class VocabularyWordUpdate(BaseModel):
+    word: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    phonetic: Optional[str] = Field(default=None, max_length=100)
+    translation: Optional[str] = Field(default=None, min_length=1)
+    definition_en: Optional[str] = None
+    word_forms: Optional[list[WordFormItem]] = None
+    category: Optional[str] = Field(default=None, max_length=50)
+    example_en: Optional[str] = None
+    example_zh: Optional[str] = None
+    mnemonic: Optional[str] = None
+    mastered: Optional[bool] = None
+    mastery_level: Optional[int] = Field(default=None, ge=0, le=5)
+
+    @field_validator("word_forms", mode="before")
+    @classmethod
+    def _parse_word_forms(cls, v):
+        if isinstance(v, str):
+            try:
+                return json.loads(v)
+            except Exception:
+                return None
+        return v
+
+
+class VocabularyWordOut(VocabularyWordBase):
+    id: int
+    user_id: int
+    mastered: bool
+    mastery_level: int
+    review_count: int
+    mistake_count: int
+    last_reviewed_at: Optional[datetime] = None
+    next_review_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class VocabularyReviewSubmit(BaseModel):
+    word_id: int
+    result: Literal["remembered", "fuzzy", "forgotten", "correct", "wrong"]
+
+
+class VocabularyBatchMastered(BaseModel):
+    word_ids: list[int] = Field(..., min_length=1)
+    mastered: bool
+
+
+class VocabularyBatchDelete(BaseModel):
+    word_ids: list[int] = Field(..., min_length=1)
+
+
+class VocabularyStatsOut(BaseModel):
+    total_count: int
+    mastered_count: int
+    learning_count: int
+    due_today_count: int
+    mistake_count: int
+    categories: list[str]
+
+
+class DailyTrendItem(BaseModel):
+    date: str
+    day_label: str
+    new_words: int
+    reviewed_words: int
+    cumulative_words: int
+
+
+class EbbinghausStageItem(BaseModel):
+    stage: int
+    name: str
+    interval_desc: str
+    count: int
+    percentage: float
+    retention_estimate: float
+    sample_words: list[str]
+
+
+class UpcomingReviewItem(BaseModel):
+    date: str
+    day_name: str
+    count: int
+    is_today: bool
+
+
+class ActivityHeatmapDay(BaseModel):
+    date: str
+    count: int
+    level: int
+
+
+class VocabularyAnalyticsOut(BaseModel):
+    streak_days: int
+    total_active_days: int
+    total_words: int
+    mastered_words: int
+    learning_words: int
+    due_today_words: int
+    today_learned_count: int
+    memory_health_score: int
+    retention_rate_avg: float
+    daily_trends: list[DailyTrendItem]
+    ebbinghaus_stages: list[EbbinghausStageItem]
+    upcoming_reviews: list[UpcomingReviewItem]
+    activity_heatmap: list[ActivityHeatmapDay]
+
+
+class VocabularyDistributeIn(BaseModel):
+    user_ids: list[int]
+    word_ids: Optional[list[int]] = None
+    date_filter: Optional[str] = None
+    date_filters: Optional[list[str]] = None
+    category_filter: Optional[str] = None
+    target_category: Optional[str] = None
+    overwrite_existing: bool = False
+
+
+class VocabularyDistributeTargetOut(BaseModel):
+    user_id: int
+    name: str
+    email: str
+    created_count: int
+    updated_count: int
+    skipped_count: int
+
+
+class VocabularyDistributeOut(BaseModel):
+    ok: bool
+    source_words_count: int
+    targets_count: int
+    total_created: int
+    total_updated: int
+    total_skipped: int
+    targets: list[VocabularyDistributeTargetOut]
     message: str

@@ -430,7 +430,7 @@ export interface ConnectedDevice {
   is_current: boolean
 }
 
-export type View = 'today' | 'weiyang' | 'calendar' | 'list' | 'heatmap' | 'memory' | 'timetable' | 'notifications' | 'changelog' | 'admin' | 'notes'
+export type View = 'today' | 'weiyang' | 'calendar' | 'list' | 'heatmap' | 'memory' | 'timetable' | 'notifications' | 'changelog' | 'admin' | 'notes' | 'words'
 
 /** Obsidian 同步过来的笔记（网页端按富文本展示）。 */
 export interface ObsidianSettings {
@@ -479,5 +479,153 @@ export interface ObsidianDistributeResult {
   path: string
   dest_path: string
   targets: ObsidianDistributeTarget[]
+  message: string
+}
+
+// ── 背单词（Vocabulary） ──────────────────────────────────────────────
+export interface WordFormItem {
+  pos: string
+  word: string
+  tran: string
+}
+
+export interface VocabularyWord {
+  id: number
+  user_id: number
+  word: string
+  phonetic?: string | null
+  translation: string
+  definition_en?: string | null
+  word_forms?: WordFormItem[] | null
+  category: string
+  example_en?: string | null
+  example_zh?: string | null
+  mnemonic?: string | null
+  mastered: boolean
+  mastery_level: number
+  review_count: number
+  mistake_count: number
+  last_reviewed_at?: string | null
+  next_review_at?: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface VocabularyWordPayload {
+  word: string
+  phonetic?: string | null
+  translation: string
+  definition_en?: string | null
+  word_forms?: WordFormItem[] | null
+  category?: string
+  example_en?: string | null
+  example_zh?: string | null
+  mnemonic?: string | null
+  mastered?: boolean
+  mastery_level?: number
+}
+
+export interface VocabularyStats {
+  total_count: number
+  mastered_count: number
+  learning_count: number
+  due_today_count: number
+  mistake_count: number
+  categories: string[]
+}
+
+export interface WordDocParsedItem {
+  word: string
+  phonetic?: string | null
+  translation: string
+  definition_en?: string | null
+  word_forms?: WordFormItem[] | null
+  category: string
+  example_en?: string | null
+  example_zh?: string | null
+  reading_context?: string | null
+  user_note?: string | null
+  selected: boolean
+}
+
+export interface WordDocParseResult {
+  count: number
+  words: WordDocParsedItem[]
+}
+
+export interface DailyTrendItem {
+  date: string
+  day_label: string
+  new_words: number
+  reviewed_words: number
+  cumulative_words: number
+}
+
+export interface EbbinghausStageItem {
+  stage: number
+  name: string
+  interval_desc: string
+  count: number
+  percentage: number
+  retention_estimate: number
+  sample_words: string[]
+}
+
+export interface UpcomingReviewItem {
+  date: string
+  day_name: string
+  count: number
+  is_today: boolean
+}
+
+export interface ActivityHeatmapDay {
+  date: string
+  count: number
+  level: number
+}
+
+export interface VocabularyAnalytics {
+  streak_days: number
+  total_active_days: number
+  total_words: number
+  mastered_words: number
+  learning_words: number
+  due_today_words: number
+  today_learned_count: number
+  memory_health_score: number
+  retention_rate_avg: number
+  daily_trends: DailyTrendItem[]
+  ebbinghaus_stages: EbbinghausStageItem[]
+  upcoming_reviews: UpcomingReviewItem[]
+  activity_heatmap: ActivityHeatmapDay[]
+}
+
+export interface VocabularyDistributePayload {
+  user_ids: number[]
+  word_ids?: number[]
+  date_filter?: string
+  date_filters?: string[]
+  category_filter?: string
+  target_category?: string
+  overwrite_existing?: boolean
+}
+
+export interface VocabularyDistributeTarget {
+  user_id: number
+  name: string
+  email: string
+  created_count: number
+  updated_count: number
+  skipped_count: number
+}
+
+export interface VocabularyDistributeResult {
+  ok: boolean
+  source_words_count: number
+  targets_count: number
+  total_created: number
+  total_updated: number
+  total_skipped: number
+  targets: VocabularyDistributeTarget[]
   message: string
 }
