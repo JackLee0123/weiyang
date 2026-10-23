@@ -54,6 +54,13 @@ export const AlertTriangle = frame(
   </>,
 )
 
+export const ArrowLeft = frame(
+  <>
+    <path d="m12 19-7-7 7-7" />
+    <path d="M19 12H5" />
+  </>,
+)
+
 export const ArrowRight = frame(
   <>
     <path d="M5 12h14" />

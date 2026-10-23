@@ -8,6 +8,8 @@ import urllib.request
 import xml.etree.ElementTree as ET
 from typing import Optional
 
+from .lemmatizer import extract_base_from_dict_trs, lemmatize_word
+
 WORD_XML_NS = {"w": "http://schemas.openxmlformats.org/wordprocessingml/2006/main"}
 
 
@@ -176,6 +178,8 @@ def query_online_dictionary(word: str) -> dict:
             "example_zh": None,
         }
 
+    lemma = lemmatize_word(clean)
+
     # 如果有多个词（例如把整句或长短语高亮了），候选包括全短语、首词、前两词
     candidates = [clean]
     tokens = clean.split()
@@ -186,9 +190,11 @@ def query_online_dictionary(word: str) -> dict:
         if len(tokens) >= 2:
             two_tokens = f"{tokens[0]} {tokens[1]}".strip(",.:;!?\"'")
             candidates.append(two_tokens)
+    elif lemma != clean and lemma not in candidates:
+        candidates.append(lemma)
 
     data = None
-    target_word = clean
+    target_word = lemma if lemma != clean else clean
     for cand in candidates:
         try:
             url_json = f"https://dict.youdao.com/jsonapi?q={urllib.parse.quote(cand)}"
@@ -201,6 +207,32 @@ def query_online_dictionary(word: str) -> dict:
                     break
         except Exception:
             pass
+
+    # 进一步从词典释义中提取权威原形（如：study 的第三人称单数形式，collaborate 的过去式和过去分词）
+    if data:
+        ec = data.get("ec", {}).get("word", [])
+        if ec:
+            trs = ec[0].get("trs", [])
+            raw_explains = []
+            for tr in trs:
+                items = tr.get("tr", [{}])[0].get("l", {}).get("i", [])
+                for it in items:
+                    if it:
+                        raw_explains.append(it)
+            dict_lemma = extract_base_from_dict_trs(raw_explains)
+            if dict_lemma and dict_lemma != target_word.lower():
+                try:
+                    url_lemma = f"https://dict.youdao.com/jsonapi?q={urllib.parse.quote(dict_lemma)}"
+                    req_lemma = urllib.request.Request(url_lemma, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req_lemma, timeout=4) as resp:
+                        lemma_data = json.loads(resp.read().decode("utf-8"))
+                        if lemma_data.get("simple") or lemma_data.get("ec") or lemma_data.get("ee"):
+                            data = lemma_data
+                            target_word = dict_lemma
+                except Exception:
+                    target_word = dict_lemma
+    elif lemma != clean:
+        target_word = lemma
 
     phonetic = None
     explain = None
@@ -356,7 +388,7 @@ def process_word_import_items(
     raw_items: list[dict],
     default_category: str = "阅读积累",
 ) -> list[dict]:
-    """对提取出的单词列表进行去重、字典查询与整合，生成最终可预览/入库的结构。"""
+    """对提取出的单词列表进行去重、词形还原、字典查询与整合，生成最终可预览/入库的结构。"""
     seen: dict[str, dict] = {}
 
     for item in raw_items:
@@ -365,15 +397,19 @@ def process_word_import_items(
         if not lower_word or len(lower_word) < 2:
             continue
 
-        if lower_word not in seen:
-            seen[lower_word] = {
-                "word": word,
+        # 尽可能转化为没有第三人称单数、过去式、过去分词、进行时的原形
+        base_word = lemmatize_word(word)
+        lower_base = base_word.lower()
+
+        if lower_base not in seen:
+            seen[lower_base] = {
+                "word": base_word,
                 "user_note": item.get("user_note", ""),
                 "context": item.get("context", ""),
             }
         else:
             # 整合备注和上下文
-            existing = seen[lower_word]
+            existing = seen[lower_base]
             if not existing["user_note"] and item.get("user_note"):
                 existing["user_note"] = item["user_note"]
             if not existing["context"] and item.get("context"):

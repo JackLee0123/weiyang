@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   BookOpen,
   CalendarDays,
@@ -21,6 +22,7 @@ import {
   Send,
   Sparkles,
   Square,
+  Target,
   Trash2,
   TrendingUp,
   Upload,
@@ -31,6 +33,7 @@ import {
 import { api } from '../lib/api'
 import { getStoredUser } from '../lib/auth'
 import { todayISO, toISO } from '../lib/date'
+import { lemmatizeWord } from '../lib/lemmatizer'
 import type {
   AdminUser,
   VocabularyAnalytics,
@@ -133,6 +136,26 @@ function formatDateGroupTitle(isoDateStr: string): string {
   }
 }
 
+// ── 单词是否处于艾宾浩斯复习节点判定（统一时区与缺失Z容错） ────────────
+export function isWordDueToday(w: VocabularyWord, nowMs = Date.now()): boolean {
+  if (w.mastered) return false
+  if (!w.next_review_at) return true
+  const raw = w.next_review_at.endsWith('Z') || w.next_review_at.includes('+') ? w.next_review_at : w.next_review_at + 'Z'
+  const time = new Date(raw).getTime()
+  if (isNaN(time)) return true
+  return time <= nowMs
+}
+
+export const STAGE_NAMES: Record<number, string> = {
+  0: '阶段 0 · 初记新学',
+  1: '阶段 1 · 24h首轮稳固',
+  2: '阶段 2 · 48h深化巩固',
+  3: '阶段 3 · 4天周期稳固',
+  4: '阶段 4 · 7天中期长效',
+  5: '阶段 5 · 15天深度强化',
+  6: '阶段 6 · 30天+ 永久牢固',
+}
+
 // ── 英译汉备用中文干扰选项库（词库单词较少时兜底保证始终有4个不重复选项） ─
 const FALLBACK_ZH_DISTRACTORS = [
   'n. 机会，机遇',
@@ -170,7 +193,13 @@ const FALLBACK_ZH_DISTRACTORS = [
 type TabType = 'all' | 'due' | 'learning' | 'mastered' | 'mistakes'
 type QuizMode = 'en_to_zh' | 'zh_to_en' | 'mixed'
 
-export function WordsView({ isAdmin: propIsAdmin }: { isAdmin?: boolean } = {}) {
+export function WordsView({
+  isAdmin: propIsAdmin,
+  initialView = 'home',
+}: {
+  isAdmin?: boolean
+  initialView?: 'home' | 'words' | 'analytics'
+} = {}) {
   const storedUser = getStoredUser()
   const isAdmin = Boolean(propIsAdmin ?? storedUser?.is_admin)
 
@@ -181,11 +210,12 @@ export function WordsView({ isAdmin: propIsAdmin }: { isAdmin?: boolean } = {}) 
   const [selectedCategory, setSelectedCategory] = useState<string>('all')
   const [searchQuery, setSearchQuery] = useState('')
 
-  // 主视图切换：生词列表 vs 艾宾浩斯智能记忆与背词统计
-  const [mainTab, setMainTab] = useState<'list' | 'analytics'>('list')
+  // 视图层次切换：'home' (看板首页) vs 'words' (生词本二级详细列表) vs 'analytics' (艾宾浩斯记忆统计)
+  const [currentView, setCurrentView] = useState<'home' | 'words' | 'analytics'>(initialView)
   const [analyticsData, setAnalyticsData] = useState<VocabularyAnalytics | null>(null)
   const [loadingAnalytics, setLoadingAnalytics] = useState(false)
   const [analyticsError, setAnalyticsError] = useState<string | null>(null)
+  const [stageFilter, setStageFilter] = useState<number | null>(null)
 
   // 批量模式状态（默认关闭：复选框为掌握状态；开启批量：复选框为多选勾选）
   const [isBatchMode, setIsBatchMode] = useState(false)
@@ -248,18 +278,49 @@ export function WordsView({ isAdmin: propIsAdmin }: { isAdmin?: boolean } = {}) 
     void loadAnalytics()
   }, [loadData, loadAnalytics])
 
+  // 综合统计（前端实时单词池与服务端统计动态同步，保障操作 0 延时与数字 100% 闭环）
+  const derivedStats = useMemo(() => {
+    if (words.length > 0 || !stats) {
+      const total = words.length
+      const mastered = words.filter((w) => w.mastered).length
+      const learning = total - mastered
+      const due = words.filter((w) => isWordDueToday(w)).length
+      const mistakes = words.filter((w) => (w.mistake_count ?? 0) > 0).length
+      return {
+        total_count: total,
+        mastered_count: mastered,
+        learning_count: learning,
+        due_today_count: due,
+        mistake_count: mistakes,
+        categories: stats?.categories ?? ['默认'],
+      }
+    }
+    return {
+      total_count: stats.total_count,
+      mastered_count: stats.mastered_count,
+      learning_count: stats.learning_count,
+      due_today_count: stats.due_today_count,
+      mistake_count: stats.mistake_count,
+      categories: stats.categories ?? ['默认'],
+    }
+  }, [stats, words])
+
   // 过滤后的单词列表
   const filteredWords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase()
-    const now = new Date().toISOString()
     return words.filter((w) => {
       // 类别筛选
       if (selectedCategory !== 'all' && w.category !== selectedCategory) return false
 
+      // 艾宾浩斯 7 阶段图表反向钻取筛选（0~5 为复习进行中阶段，6 为熟练掌握阶段）
+      if (stageFilter !== null) {
+        const lvl = w.mastered ? 6 : Math.min(Math.max(w.mastery_level ?? 0, 0), 5)
+        if (lvl !== stageFilter) return false
+      }
+
       // 标签页筛选
       if (tab === 'due') {
-        if (w.mastered) return false
-        if (w.next_review_at && w.next_review_at > now) return false
+        if (!isWordDueToday(w)) return false
       } else if (tab === 'learning') {
         if (w.mastered) return false
       } else if (tab === 'mastered') {
@@ -280,7 +341,7 @@ export function WordsView({ isAdmin: propIsAdmin }: { isAdmin?: boolean } = {}) 
 
       return true
     })
-  }, [words, tab, selectedCategory, searchQuery])
+  }, [words, tab, selectedCategory, searchQuery, stageFilter])
 
   // 按日期归类分组（最新录入在最前）
   const groupedWords = useMemo(() => {
@@ -324,6 +385,18 @@ export function WordsView({ isAdmin: propIsAdmin }: { isAdmin?: boolean } = {}) 
           : item,
       ),
     )
+    setStats((prev) => {
+      if (!prev) return prev
+      const delta = nextMastered ? 1 : -1
+      return {
+        ...prev,
+        mastered_count: Math.max(0, prev.mastered_count + delta),
+        learning_count: Math.max(0, prev.learning_count - delta),
+        due_today_count: nextMastered
+          ? Math.max(0, prev.due_today_count - (isWordDueToday(word) ? 1 : 0))
+          : prev.due_today_count + 1,
+      }
+    })
     try {
       await api.toggleWordMastered(word.id, nextMastered)
       void api.getWordStats().then(setStats)
@@ -407,791 +480,1074 @@ export function WordsView({ isAdmin: propIsAdmin }: { isAdmin?: boolean } = {}) 
 
   return (
     <div className="space-y-6">
-      {/* 头部与操作区 */}
-      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <h1 className="text-xl font-bold tracking-tight text-ink dark:text-slate-100 sm:text-2xl">背单词</h1>
-            <span className="inline-flex items-center gap-1 rounded-full bg-brand-soft px-2.5 py-0.5 text-xs font-medium text-brand dark:bg-teal-950/60 dark:text-teal-300">
-              <Sparkles size={12} />
-              艾宾浩斯智能记忆
-            </span>
-          </div>
-          <p className="mt-1 text-xs text-ink-muted dark:text-slate-400">
-            按日期记录生词 · 汉英互测成果检验 · 智能复习防遗忘
-          </p>
-        </div>
-
-        {/* 顶部操作按键（移动端采用2列网格触控卡片，平板与桌面端自然内联流式排列） */}
-        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center sm:gap-2">
-          <button
-            onClick={() => setShowFlashcardModal(true)}
-            disabled={words.length === 0}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-2 text-xs font-medium text-ink shadow-sm transition-colors hover:bg-surface-muted disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-            title="沉浸式翻卡背词"
-          >
-            <BookOpen size={14} className="text-brand dark:text-teal-300" />
-            <span>闪卡刷词</span>
-          </button>
-
-          <button
-            onClick={() => setShowQuizModal(true)}
-            disabled={words.length === 0}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-2 text-xs font-medium text-ink shadow-sm transition-colors hover:bg-surface-muted disabled:opacity-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-            title="英译汉选择题与汉译英拼写默写"
-          >
-            <GraduationCap size={14} className="text-brand dark:text-teal-300" />
-            <span>成果检测</span>
-          </button>
-
-          <button
-            onClick={() => setShowBatchModal(true)}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-2 text-xs font-medium text-ink shadow-sm transition-colors hover:bg-surface-muted dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-          >
-            <Languages size={14} />
-            <span>批量导入</span>
-          </button>
-
-          <button
-            onClick={() => setShowWordModal(true)}
-            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-300/80 bg-amber-50/60 px-3 py-2 text-xs font-medium text-amber-900 shadow-sm transition-colors hover:bg-amber-100 dark:border-amber-700/60 dark:bg-amber-950/30 dark:text-amber-200 dark:hover:bg-amber-900/40"
-            title="上传 Word (.docx) 阅读文档识别黄色高亮生词"
-          >
-            <FileText size={14} className="text-amber-600 dark:text-amber-400" />
-            <span>导入 Word</span>
-          </button>
-
-          {isAdmin && (
-            <button
-              onClick={() => handleOpenDistribute()}
-              className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-purple-300/80 bg-purple-50/70 px-3 py-2 text-xs font-medium text-purple-900 shadow-sm transition-colors hover:bg-purple-100 dark:border-purple-700/60 dark:bg-purple-950/40 dark:text-purple-200 dark:hover:bg-purple-900/50"
-              title="管理员将单词词库分发给其他指定用户"
-            >
-              <Send size={14} className="text-purple-600 dark:text-purple-400" />
-              <span>分发词库</span>
-            </button>
-          )}
-
-          <button
-            onClick={() => {
-              setEditingWord(null)
-              setShowAddModal(true)
-            }}
-            className={`${
-              isAdmin ? 'col-span-1' : 'col-span-2'
-            } sm:col-span-1 inline-flex items-center justify-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-brand-deep dark:bg-teal-600 dark:hover:bg-teal-500`}
-          >
-            <Plus size={14} />
-            <span>添加生词</span>
-          </button>
-        </div>
-      </div>
-
-      {/* 视图切换：生词列表 vs 艾宾浩斯智能记忆与背词统计 */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-line/70 pb-3 dark:border-slate-800">
-        <div className="w-full sm:w-auto grid grid-cols-2 gap-1 rounded-xl border border-line bg-paper p-1 dark:border-slate-800 dark:bg-slate-900">
-          <button
-            type="button"
-            onClick={() => setMainTab('list')}
-            className={`flex items-center justify-center gap-1.5 rounded-lg px-3 sm:px-4 py-2 text-xs font-semibold transition-all ${
-              mainTab === 'list'
-                ? 'bg-surface text-ink shadow-2xs dark:bg-slate-800 dark:text-slate-100'
-                : 'text-ink-muted hover:text-ink dark:text-slate-400'
-            }`}
-          >
-            <BookOpen size={14} className={mainTab === 'list' ? 'text-brand dark:text-teal-400' : ''} />
-            <span>
-              <span className="sm:hidden">生词列表</span>
-              <span className="hidden sm:inline">生词本列表</span>
-            </span>
-            <span className="rounded-full bg-slate-200/70 px-1.5 py-0.2 text-[10px] font-mono text-ink-muted dark:bg-slate-700 dark:text-slate-300">
-              {words.length}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setMainTab('analytics')
-              void loadAnalytics()
-            }}
-            className={`flex items-center justify-center gap-1.5 rounded-lg px-3 sm:px-4 py-2 text-xs font-semibold transition-all ${
-              mainTab === 'analytics'
-                ? 'bg-brand text-white shadow-sm dark:bg-teal-600'
-                : 'text-ink-muted hover:text-ink dark:text-slate-400'
-            }`}
-          >
-            <TrendingUp size={14} />
-            <span>
-              <span className="sm:hidden">记忆统计</span>
-              <span className="hidden sm:inline">艾宾浩斯智能记忆与背词统计</span>
-            </span>
-            {(stats?.due_today_count ?? 0) > 0 && (
-              <span
-                className={`rounded-full px-1.5 py-0.2 text-[10px] font-mono font-bold ${
-                  mainTab === 'analytics'
-                    ? 'bg-white text-brand dark:text-teal-700'
-                    : 'bg-amber-500 text-white animate-pulse'
-                }`}
-                title="今日有艾宾浩斯节点到期待复习单词"
-              >
-                {stats?.due_today_count}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {mainTab === 'list' ? (
-          <button
-            type="button"
-            onClick={() => {
-              setMainTab('analytics')
-              void loadAnalytics()
-            }}
-            className="inline-flex items-center gap-1.5 text-xs text-brand hover:underline dark:text-teal-400"
-          >
-            <Flame size={14} className="text-amber-500" />
-            <span>
-              已连续坚持 <strong>{analyticsData?.streak_days ?? 1}</strong> 天 · 查看艾宾浩斯曲线与打卡趋势 →
-            </span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => void loadAnalytics()}
-            disabled={loadingAnalytics}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-ink-muted hover:text-ink dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400"
-          >
-            <RotateCcw size={12} className={loadingAnalytics ? 'animate-spin' : ''} />
-            <span>刷新图表</span>
-          </button>
-        )}
-      </div>
-
-      {mainTab === 'analytics' ? (
-        loadingAnalytics && !analyticsData ? (
-          <div className="flex h-64 flex-col items-center justify-center gap-3">
-            <Loader2 className="animate-spin text-brand dark:text-teal-400" size={32} />
-            <p className="text-xs text-ink-muted dark:text-slate-400">正在生成艾宾浩斯记忆模型与天数统计图表...</p>
-          </div>
-        ) : analyticsError && !analyticsData ? (
-          <div className="flex h-64 flex-col items-center justify-center gap-3 rounded-2xl border border-rose-200 bg-rose-50/50 p-6 text-center dark:border-rose-900/60 dark:bg-rose-950/20">
-            <p className="text-sm font-semibold text-rose-700 dark:text-rose-400">
-              数据加载未完成或请求超时
-            </p>
-            <p className="text-xs text-ink-muted dark:text-slate-400 max-w-sm">
-              {analyticsError}
-            </p>
-            <button
-              type="button"
-              onClick={() => void loadAnalytics()}
-              disabled={loadingAnalytics}
-              className="mt-2 inline-flex items-center gap-2 rounded-xl bg-brand px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-brand-deep dark:bg-teal-600"
-            >
-              <RotateCcw size={14} className={loadingAnalytics ? 'animate-spin' : ''} />
-              <span>重新加载数据与图表</span>
-            </button>
-          </div>
-        ) : analyticsData ? (
-          <VocabularyAnalyticsView
-            data={analyticsData}
-            onStartReview={() => setShowQuizModal(true)}
-            onFilterStageWords={(stage) => {
-              setMainTab('list')
-              if (stage === 6) setTab('mastered')
-              else if (stage === 0) setTab('learning')
-              else setTab('all')
-            }}
-          />
-        ) : (
-          <div className="flex h-64 flex-col items-center justify-center gap-3 rounded-2xl border border-line bg-surface p-6 text-center dark:border-slate-800 dark:bg-slate-900">
-            <p className="text-xs text-ink-muted dark:text-slate-400">正在准备艾宾浩斯记忆模型数据...</p>
-            <button
-              type="button"
-              onClick={() => void loadAnalytics()}
-              className="inline-flex items-center gap-2 rounded-xl bg-brand px-4 py-2 text-xs font-semibold text-white hover:bg-brand-deep"
-            >
-              <RotateCcw size={14} />
-              <span>立即加载统计图表</span>
-            </button>
-          </div>
-        )
-      ) : (
-        <>
-          {/* 记忆看板指标 */}
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div className="rounded-xl border border-line bg-surface p-3.5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          <p className="text-xs text-ink-muted dark:text-slate-400">词汇总量</p>
-          <p className="mt-1.5 text-2xl font-bold tracking-tight text-ink dark:text-slate-100">
-            {stats?.total_count ?? 0}
-          </p>
-          <div className="mt-1 text-[11px] text-ink-faint dark:text-slate-500">累计收录生词</div>
-        </div>
-
-        <div className="rounded-xl border border-line bg-surface p-3.5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex items-center justify-between">
-            <p className="text-xs text-ink-muted dark:text-slate-400">今日待复习</p>
-            {(stats?.due_today_count ?? 0) > 0 && (
-              <span className="inline-block h-2 w-2 rounded-full bg-semantic-warn" />
-            )}
-          </div>
-          <p className="mt-1.5 text-2xl font-bold tracking-tight text-semantic-warn">
-            {stats?.due_today_count ?? 0}
-          </p>
-          <div className="mt-1 text-[11px] text-ink-faint dark:text-slate-500">记忆遗忘曲线节点</div>
-        </div>
-
-        <div className="rounded-xl border border-line bg-surface p-3.5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          <p className="text-xs text-ink-muted dark:text-slate-400">已掌握词汇</p>
-          <p className="mt-1.5 text-2xl font-bold tracking-tight text-semantic-ok">
-            {stats?.mastered_count ?? 0}
-          </p>
-          <div className="mt-1 text-[11px] text-ink-faint dark:text-slate-500">已勾选掌握</div>
-        </div>
-
-        <div className="rounded-xl border border-line bg-surface p-3.5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
-          <p className="text-xs text-ink-muted dark:text-slate-400">错题重难点</p>
-          <p className="mt-1.5 text-2xl font-bold tracking-tight text-semantic-danger">
-            {stats?.mistake_count ?? 0}
-          </p>
-          <div className="mt-1 text-[11px] text-ink-faint dark:text-slate-500">测验易错词积累</div>
-        </div>
-      </div>
-
-      {/* 筛选过滤与批量切换工具栏 */}
-      <div className="space-y-3">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          {/* 状态 Tabs（支持移动端单行横滑，桌面端整齐排列） */}
-          <div className="flex items-center gap-1 overflow-x-auto no-scrollbar scroll-smooth rounded-lg border border-line bg-paper p-1 dark:border-slate-800 dark:bg-slate-900">
-            <button
-              onClick={() => setTab('all')}
-              className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                tab === 'all'
-                  ? 'bg-surface text-ink shadow-sm dark:bg-slate-800 dark:text-slate-100'
-                  : 'text-ink-muted hover:text-ink dark:text-slate-400 dark:hover:text-slate-200'
-              }`}
-            >
-              全部 ({words.length})
-            </button>
-            <button
-              onClick={() => setTab('due')}
-              className={`shrink-0 flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                tab === 'due'
-                  ? 'bg-surface text-semantic-warn shadow-sm dark:bg-slate-800'
-                  : 'text-ink-muted hover:text-ink dark:text-slate-400 dark:hover:text-slate-200'
-              }`}
-            >
-              <span>待复习</span>
-              {(stats?.due_today_count ?? 0) > 0 && (
-                <span className="rounded-full bg-semantic-warn/15 px-1.5 py-0.2 text-[10px] font-bold text-semantic-warn">
-                  {stats?.due_today_count}
+      {/* ────────────────────────────────────────────────────────────────
+          第 1 层：总览首页（仿百词斩风格，主次分明，大卡片核心功能专区）
+         ──────────────────────────────────────────────────────────────── */}
+      {currentView === 'home' && (
+        <div className="space-y-6">
+          {/* 头部与辅助操作区 */}
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <div className="flex items-center gap-2.5">
+                <h1 className="text-xl font-bold tracking-tight text-ink dark:text-slate-100 sm:text-2xl">背单词</h1>
+                <span className="inline-flex items-center gap-1 rounded-full bg-brand-soft px-2.5 py-0.5 text-xs font-medium text-brand dark:bg-teal-950/60 dark:text-teal-300">
+                  <Sparkles size={12} />
+                  艾宾浩斯智能记忆
                 </span>
-              )}
-            </button>
-            <button
-              onClick={() => setTab('learning')}
-              className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                tab === 'learning'
-                  ? 'bg-surface text-ink shadow-sm dark:bg-slate-800 dark:text-slate-100'
-                  : 'text-ink-muted hover:text-ink dark:text-slate-400 dark:hover:text-slate-200'
-              }`}
-            >
-              学习中 ({stats?.learning_count ?? 0})
-            </button>
-            <button
-              onClick={() => setTab('mastered')}
-              className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                tab === 'mastered'
-                  ? 'bg-surface text-semantic-ok shadow-sm dark:bg-slate-800'
-                  : 'text-ink-muted hover:text-ink dark:text-slate-400 dark:hover:text-slate-200'
-              }`}
-            >
-              已掌握 ({stats?.mastered_count ?? 0})
-            </button>
-            <button
-              onClick={() => setTab('mistakes')}
-              className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
-                tab === 'mistakes'
-                  ? 'bg-surface text-semantic-danger shadow-sm dark:bg-slate-800'
-                  : 'text-ink-muted hover:text-ink dark:text-slate-400 dark:hover:text-slate-200'
-              }`}
-            >
-              错题本 ({stats?.mistake_count ?? 0})
-            </button>
-          </div>
-
-          {/* 右侧：全部分类 + 【批量处理按键】 + 搜索框（手机端分行铺满，平板/PC端自然内联） */}
-          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-            <div className="flex items-center gap-2 w-full sm:w-auto">
-              <select
-                value={selectedCategory}
-                onChange={(e) => setSelectedCategory(e.target.value)}
-                className="flex-1 sm:flex-initial rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs text-ink shadow-sm focus:border-brand focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
-              >
-                <option value="all">全部分类</option>
-                {stats?.categories?.map((cat) => (
-                  <option key={cat} value={cat}>
-                    {cat}
-                  </option>
-                ))}
-              </select>
-
-              {/* 用户要求的【批量处理选项】：开启后复选框用于批量选择，不选则起到正常已掌握勾选框作用 */}
-              <button
-                type="button"
-                onClick={() => {
-                  setIsBatchMode((prev) => {
-                    const next = !prev
-                    if (!next) setSelectedIds([])
-                    return next
-                  })
-                }}
-                className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
-                  isBatchMode
-                    ? 'border-brand bg-brand text-white shadow-sm dark:bg-teal-600'
-                    : 'border-line bg-surface text-ink hover:bg-surface-muted dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200'
-                }`}
-                title={isBatchMode ? '退出批量处理模式' : '进入批量处理，将复选框切换为多选操作'}
-              >
-                <CheckSquare size={13} />
-                <span>{isBatchMode ? '退出批量' : '批量处理'}</span>
-              </button>
+              </div>
+              <p className="mt-1 text-xs text-ink-muted dark:text-slate-400">
+                按日期记录生词 · 汉英互测成果检验 · 智能复习防遗忘
+              </p>
             </div>
 
-            <div className="relative w-full sm:w-56">
-              <Search
-                size={14}
-                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint dark:text-slate-500"
-              />
-              <input
-                type="text"
-                placeholder="搜索单词 / 中文释义 / 助记..."
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                className="w-full rounded-lg border border-line bg-surface py-1.5 pl-8 pr-3 text-xs text-ink placeholder:text-ink-faint focus:border-brand focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
-              />
-              {searchQuery && (
-                <button
-                  onClick={() => setSearchQuery('')}
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink dark:hover:text-slate-300"
-                >
-                  <X size={12} />
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
+            {/* 顶部辅助管理工具条（主功能下沉为主舞台卡片，此处仅保留紧凑的管理工具） */}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowBatchModal(true)}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-2 text-xs font-medium text-ink shadow-sm transition-colors hover:bg-surface-muted dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                title="文本格式批量导入生词"
+              >
+                <Languages size={14} />
+                <span>批量导入</span>
+              </button>
 
-        {/* 批量处理工具条（手机端优化为2列触控栅格，平板与桌面端自然流式） */}
-        {isBatchMode && (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-brand/25 bg-brand-soft/70 p-3 sm:px-4 sm:py-2.5 text-xs text-brand animate-in fade-in dark:border-teal-800/50 dark:bg-teal-950/50 dark:text-teal-200">
-            <div className="flex items-center justify-between sm:justify-start gap-3 w-full sm:w-auto">
               <button
                 type="button"
-                onClick={toggleSelectAll}
-                className="flex items-center gap-1.5 font-medium hover:opacity-80"
+                onClick={() => setShowWordModal(true)}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-300/80 bg-amber-50/60 px-3 py-2 text-xs font-medium text-amber-900 shadow-sm transition-colors hover:bg-amber-100 dark:border-amber-700/60 dark:bg-amber-950/30 dark:text-amber-200 dark:hover:bg-amber-900/40"
+                title="上传 Word (.docx) 阅读文档识别黄色高亮生词"
               >
-                {selectedIds.length > 0 && selectedIds.length === filteredWords.length ? (
-                  <CheckSquare size={15} />
-                ) : (
-                  <Square size={15} />
-                )}
-                <span>全选当前 ({filteredWords.length})</span>
+                <FileText size={14} className="text-amber-600 dark:text-amber-400" />
+                <span>导入 Word</span>
               </button>
-              <span className="text-[11px] text-ink-muted dark:text-slate-400">
-                已选中 <strong className="text-brand dark:text-teal-300">{selectedIds.length}</strong> 个单词
-              </span>
-            </div>
 
-            <div className="grid grid-cols-2 gap-1.5 w-full sm:w-auto sm:flex sm:flex-wrap sm:items-center sm:gap-2">
-              <button
-                type="button"
-                disabled={selectedIds.length === 0}
-                onClick={() => setShowQuizModal(true)}
-                className="rounded-lg border border-brand/30 bg-surface px-2.5 py-1.5 sm:px-3 sm:py-1 text-center font-medium text-brand hover:bg-surface-muted disabled:opacity-40 dark:bg-slate-900 dark:text-teal-300 text-2xs sm:text-xs"
-              >
-                针对所选测验
-              </button>
-              <button
-                type="button"
-                disabled={selectedIds.length === 0}
-                onClick={() => void handleBatchMastered(true)}
-                className="rounded-lg border border-brand/30 bg-surface px-2.5 py-1.5 sm:px-3 sm:py-1 text-center font-medium text-brand hover:bg-surface-muted disabled:opacity-40 dark:bg-slate-900 dark:text-teal-300 text-2xs sm:text-xs"
-              >
-                标记已掌握
-              </button>
-              <button
-                type="button"
-                disabled={selectedIds.length === 0}
-                onClick={() => void handleBatchMastered(false)}
-                className="rounded-lg border border-brand/30 bg-surface px-2.5 py-1.5 sm:px-3 sm:py-1 text-center font-medium text-brand hover:bg-surface-muted disabled:opacity-40 dark:bg-slate-900 dark:text-teal-300 text-2xs sm:text-xs"
-              >
-                设为学习中
-              </button>
-              <button
-                type="button"
-                disabled={selectedIds.length === 0}
-                onClick={() => void handleBatchDelete()}
-                className="rounded-lg border border-semantic-danger/30 bg-surface px-2.5 py-1.5 sm:px-3 sm:py-1 text-center font-medium text-semantic-danger hover:bg-semantic-danger/10 disabled:opacity-40 dark:bg-slate-900 text-2xs sm:text-xs"
-              >
-                批量删除
-              </button>
               {isAdmin && (
                 <button
                   type="button"
-                  disabled={selectedIds.length === 0}
                   onClick={() => handleOpenDistribute()}
-                  className="rounded-lg border border-purple-400/50 bg-purple-50 px-2.5 py-1.5 sm:px-3 sm:py-1 text-center font-medium text-purple-700 hover:bg-purple-100 disabled:opacity-40 dark:bg-purple-950/40 dark:text-purple-300 dark:hover:bg-purple-900/50 text-2xs sm:text-xs"
-                  title="管理员将所选单词分发给指定用户"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-purple-300/80 bg-purple-50/70 px-3 py-2 text-xs font-medium text-purple-900 shadow-sm transition-colors hover:bg-purple-100 dark:border-purple-700/60 dark:bg-purple-950/40 dark:text-purple-200 dark:hover:bg-purple-900/50"
+                  title="管理员将单词词库分发给其他指定用户"
                 >
-                  分发所选 ({selectedIds.length})
+                  <Send size={14} className="text-purple-600 dark:text-purple-400" />
+                  <span>分发词库</span>
                 </button>
               )}
+
               <button
                 type="button"
                 onClick={() => {
-                  setIsBatchMode(false)
-                  setSelectedIds([])
+                  setEditingWord(null)
+                  setShowAddModal(true)
                 }}
-                className={`${isAdmin ? 'col-span-1' : 'col-span-2'} sm:col-span-1 rounded-lg bg-brand/10 px-2.5 py-1.5 sm:py-1 text-center text-2xs sm:text-[11px] font-semibold text-brand hover:bg-brand/20 dark:text-teal-300`}
+                className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 text-xs font-semibold text-white shadow-sm transition-colors hover:bg-brand-deep dark:bg-teal-600 dark:hover:bg-teal-500"
               >
-                退出批量
+                <Plus size={14} />
+                <span>添加生词</span>
               </button>
             </div>
           </div>
-        )}
-      </div>
 
-      {/* 单词列表区（按日期归类） */}
-      {loading ? (
-        <div className="flex h-60 items-center justify-center">
-          <Loader2 size={24} className="animate-spin text-ink-faint" />
-        </div>
-      ) : filteredWords.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-line bg-surface p-12 text-center dark:border-slate-800 dark:bg-slate-900">
-          <BookOpen size={36} className="mx-auto text-ink-faint dark:text-slate-600" />
-          <p className="mt-3 text-sm font-medium text-ink dark:text-slate-200">
-            {words.length === 0 ? '生词本还是空的，快来添加单词吧！' : '没有符合筛选条件的单词'}
-          </p>
-          <p className="mt-1 text-xs text-ink-muted dark:text-slate-400">
-            随时添加你不认识的英文生词，并开启成果测验与智能复习。
-          </p>
-          <div className="mt-5 flex justify-center gap-2">
-            <button
-              onClick={() => {
-                setEditingWord(null)
-                setShowAddModal(true)
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 text-xs font-medium text-white shadow-sm hover:bg-brand-deep dark:bg-teal-600"
-            >
-              <Plus size={14} />
-              添加生词
-            </button>
-            <button
-              onClick={() => setShowBatchModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 py-2 text-xs font-medium text-ink hover:bg-surface-muted dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
-            >
-              批量导入
-            </button>
-            <button
-              onClick={() => setShowWordModal(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300/80 bg-amber-50/60 px-3.5 py-2 text-xs font-medium text-amber-900 shadow-sm hover:bg-amber-100 dark:border-amber-700/60 dark:bg-amber-950/30 dark:text-amber-200"
-            >
-              <FileText size={14} className="text-amber-600 dark:text-amber-400" />
-              导入 Word
-            </button>
+          {/* 视图分段选择条 */}
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-line/70 pb-3 dark:border-slate-800">
+            <div className="w-full sm:w-auto grid grid-cols-2 gap-1 rounded-xl border border-line bg-paper p-1 dark:border-slate-800 dark:bg-slate-900">
+              <button
+                type="button"
+                onClick={() => setCurrentView('words')}
+                className="flex items-center justify-center gap-1.5 rounded-lg px-3 sm:px-4 py-2 text-xs font-semibold transition-all text-ink-muted hover:text-ink hover:bg-surface/80 dark:text-slate-400 dark:hover:bg-slate-800"
+              >
+                <BookOpen size={14} />
+                <span>生词本详细列表</span>
+                <span className="rounded-full bg-slate-200/70 px-1.5 py-0.2 text-[10px] font-mono text-ink-muted dark:bg-slate-700 dark:text-slate-300">
+                  {words.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setCurrentView('analytics')
+                  void loadAnalytics()
+                }}
+                className="flex items-center justify-center gap-1.5 rounded-lg px-3 sm:px-4 py-2 text-xs font-semibold transition-all text-ink-muted hover:text-ink hover:bg-surface/80 dark:text-slate-400 dark:hover:bg-slate-800"
+              >
+                <TrendingUp size={14} />
+                <span>艾宾浩斯智能记忆与背词统计</span>
+                {derivedStats.due_today_count > 0 && (
+                  <span
+                    className="rounded-full px-1.5 py-0.2 text-[10px] font-mono font-bold bg-amber-500 text-white animate-pulse"
+                    title="今日有艾宾浩斯节点到期待复习单词"
+                  >
+                    {derivedStats.due_today_count}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {/* 右侧展示纯打卡徽章，避免重复放置跳转链接 */}
+            <div className="inline-flex items-center gap-1.5 rounded-full bg-amber-500/10 px-3 py-1 text-xs font-medium text-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
+              <Flame size={14} className="text-amber-500 fill-amber-500" />
+              <span>已连续打卡 <strong>{analyticsData?.streak_days ?? 1}</strong> 天</span>
+            </div>
           </div>
-        </div>
-      ) : (
-        <div className="space-y-6">
-          {/* 按日期分组渲染 */}
-          {groupedWords.map((group) => (
-            <div key={group.dateKey} className="space-y-2">
-              {/* 日期分类标题栏 */}
-              <div className="flex flex-wrap items-center justify-between gap-1.5 px-1 text-xs font-semibold text-ink-muted dark:text-slate-400">
-                <div className="flex items-center gap-1.5">
-                  <CalendarDays size={14} className="text-brand dark:text-teal-300" />
-                  <span className="text-ink dark:text-slate-200">{group.title}</span>
-                  <span className="rounded-full bg-surface-muted px-2 py-0.2 text-[10px] font-normal text-ink-soft dark:bg-slate-800">
-                    {group.words.length} 词
+
+          {/* 记忆看板 4 维指标 */}
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div
+              onClick={() => {
+                setTab('all')
+                setCurrentView('words')
+              }}
+              className="cursor-pointer rounded-xl border border-line bg-surface p-3.5 shadow-sm transition-all hover:border-brand/50 hover:shadow-md dark:border-slate-800 dark:bg-slate-900"
+              title="点击查看所有生词"
+            >
+              <p className="text-xs text-ink-muted dark:text-slate-400">词汇总量</p>
+              <p className="mt-1.5 text-2xl font-bold tracking-tight text-ink dark:text-slate-100">
+                {derivedStats.total_count}
+              </p>
+              <div className="mt-1 text-[11px] text-ink-faint dark:text-slate-500">累计收录生词 · 点击查看</div>
+            </div>
+
+            <div
+              onClick={() => {
+                setTab('due')
+                setCurrentView('words')
+              }}
+              className="cursor-pointer rounded-xl border border-line bg-surface p-3.5 shadow-sm transition-all hover:border-semantic-warn/50 hover:shadow-md dark:border-slate-800 dark:bg-slate-900"
+              title="点击查看待复习生词"
+            >
+              <div className="flex items-center justify-between">
+                <p className="text-xs text-ink-muted dark:text-slate-400">今日待复习</p>
+                {derivedStats.due_today_count > 0 && (
+                  <span className="inline-block h-2 w-2 rounded-full bg-semantic-warn" />
+                )}
+              </div>
+              <p className="mt-1.5 text-2xl font-bold tracking-tight text-semantic-warn">
+                {derivedStats.due_today_count}
+              </p>
+              <div className="mt-1 text-[11px] text-ink-faint dark:text-slate-500">记忆遗忘曲线节点</div>
+            </div>
+
+            <div
+              onClick={() => {
+                setTab('mastered')
+                setCurrentView('words')
+              }}
+              className="cursor-pointer rounded-xl border border-line bg-surface p-3.5 shadow-sm transition-all hover:border-semantic-ok/50 hover:shadow-md dark:border-slate-800 dark:bg-slate-900"
+              title="点击查看已掌握生词"
+            >
+              <p className="text-xs text-ink-muted dark:text-slate-400">已掌握词汇</p>
+              <p className="mt-1.5 text-2xl font-bold tracking-tight text-semantic-ok">
+                {derivedStats.mastered_count}
+              </p>
+              <div className="mt-1 text-[11px] text-ink-faint dark:text-slate-500">已勾选掌握</div>
+            </div>
+
+            <div
+              onClick={() => {
+                setTab('mistakes')
+                setCurrentView('words')
+              }}
+              className="cursor-pointer rounded-xl border border-line bg-surface p-3.5 shadow-sm transition-all hover:border-semantic-danger/50 hover:shadow-md dark:border-slate-800 dark:bg-slate-900"
+              title="点击查看错题本"
+            >
+              <p className="text-xs text-ink-muted dark:text-slate-400">错题重难点</p>
+              <p className="mt-1.5 text-2xl font-bold tracking-tight text-semantic-danger">
+                {derivedStats.mistake_count}
+              </p>
+              <div className="mt-1 text-[11px] text-ink-faint dark:text-slate-500">测验易错词积累</div>
+            </div>
+          </div>
+
+          {/* 百词斩风格核心任务看板 (今日背词与复习任务) */}
+          <div className="relative overflow-hidden rounded-2xl border border-brand/20 bg-gradient-to-br from-brand/5 via-surface to-brand-soft/20 p-5 sm:p-7 shadow-sm dark:border-teal-800/40 dark:from-teal-950/30 dark:via-slate-900 dark:to-slate-900">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-brand text-white shadow-2xs dark:bg-teal-600">
+                    <Target size={16} />
+                  </span>
+                  <h2 className="text-base font-bold text-ink dark:text-slate-100 sm:text-lg">
+                    今日背词与复习任务
+                  </h2>
+                  {derivedStats.due_today_count > 0 ? (
+                    <span className="rounded-full bg-amber-500/15 px-2.5 py-0.5 text-xs font-bold text-amber-600 dark:text-amber-400">
+                      待复习 {derivedStats.due_today_count} 词
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-emerald-500/15 px-2.5 py-0.5 text-xs font-bold text-emerald-600 dark:text-emerald-400">
+                      今日复习已清空
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-ink-muted dark:text-slate-400 leading-relaxed max-w-xl">
+                  {derivedStats.due_today_count > 0
+                    ? `根据艾宾浩斯遗忘曲线，今日有 ${derivedStats.due_today_count} 个单词进入黄金复习节点，立即进入第二页生词列表巩固记忆！`
+                    : '太棒了！今日计划内的艾宾浩斯复习任务已全部完成，你可以随时翻看生词本或开启成果测验。'}
+                </p>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  if (derivedStats.due_today_count > 0) {
+                    setTab('due')
+                  }
+                  setCurrentView('words')
+                }}
+                className="inline-flex items-center justify-center gap-2 rounded-xl bg-brand px-5 py-3 text-sm font-bold text-white shadow-md shadow-brand/20 transition-all hover:bg-brand-deep hover:shadow-lg hover:scale-[1.02] active:scale-[0.98] dark:bg-teal-600 dark:hover:bg-teal-500"
+              >
+                <span>继续学习</span>
+                <ArrowRight size={16} />
+              </button>
+            </div>
+
+            {/* 掌握进度条 */}
+            <div className="mt-4 pt-4 border-t border-line/60 dark:border-slate-800">
+              <div className="flex items-center justify-between text-xs text-ink-muted dark:text-slate-400 mb-1.5">
+                <span>总掌握进度</span>
+                <span className="font-semibold text-brand dark:text-teal-400">
+                  {derivedStats.total_count ? Math.round(((derivedStats.mastered_count || 0) / derivedStats.total_count) * 100) : 0}%
+                  {' '}({derivedStats.mastered_count} / {derivedStats.total_count})
+                </span>
+              </div>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-800">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-brand to-teal-400 transition-all duration-500"
+                  style={{
+                    width: `${
+                      derivedStats.total_count
+                        ? Math.min(100, Math.round(((derivedStats.mastered_count || 0) / derivedStats.total_count) * 100))
+                        : 0
+                    }%`,
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* 核心主要功能大卡片专区：闪卡刷词 & 成果检测 */}
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5">
+            {/* 卡片 1：闪卡刷词 */}
+            <div
+              onClick={() => {
+                if (words.length > 0) setShowFlashcardModal(true)
+              }}
+              className="group relative flex flex-col justify-between overflow-hidden rounded-2xl border-2 border-indigo-200/80 bg-gradient-to-br from-indigo-50/70 via-surface to-indigo-50/30 p-5 sm:p-6 shadow-sm transition-all hover:border-indigo-400 hover:shadow-md dark:border-indigo-900/60 dark:from-indigo-950/30 dark:via-slate-900 dark:to-slate-900 dark:hover:border-indigo-700 cursor-pointer"
+            >
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-md shadow-indigo-600/25 dark:bg-indigo-500">
+                    <BookOpen size={24} />
+                  </div>
+                  <span className="rounded-full border border-indigo-200 bg-indigo-100/70 px-2.5 py-0.5 text-xs font-semibold text-indigo-700 dark:border-indigo-800 dark:bg-indigo-950/80 dark:text-indigo-300">
+                    沉浸翻卡
                   </span>
                 </div>
-                <div className="flex items-center gap-2">
+
+                <div>
+                  <h3 className="text-lg font-bold text-ink dark:text-slate-100">闪卡刷词</h3>
+                  <p className="mt-1 text-xs leading-relaxed text-ink-muted dark:text-slate-400">
+                    全屏沉浸式正反面翻卡，融入高保真真人发音与助记技巧，主动回想加深记忆。
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px] text-indigo-700 dark:text-indigo-300">
+                  <span className="rounded-md bg-indigo-100/60 px-2 py-0.5 dark:bg-indigo-950/60">🎙️ 真人发音</span>
+                  <span className="rounded-md bg-indigo-100/60 px-2 py-0.5 dark:bg-indigo-950/60">💡 助记口诀</span>
+                  <span className="rounded-md bg-indigo-100/60 px-2 py-0.5 dark:bg-indigo-950/60">⌨️ 空格翻转</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setShowFlashcardModal(true)
+                }}
+                disabled={words.length === 0}
+                className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white shadow-sm transition-all hover:bg-indigo-700 hover:shadow-indigo-600/20 active:scale-[0.99] disabled:opacity-50 dark:bg-indigo-600 dark:hover:bg-indigo-500"
+              >
+                <span>闪卡刷词</span>
+                <ArrowRight size={14} />
+              </button>
+            </div>
+
+            {/* 卡片 2：成果检测 */}
+            <div
+              onClick={() => {
+                if (words.length > 0) setShowQuizModal(true)
+              }}
+              className="group relative flex flex-col justify-between overflow-hidden rounded-2xl border-2 border-teal-200/80 bg-gradient-to-br from-teal-50/70 via-surface to-teal-50/30 p-5 sm:p-6 shadow-sm transition-all hover:border-teal-400 hover:shadow-md dark:border-teal-900/60 dark:from-teal-950/30 dark:via-slate-900 dark:to-slate-900 dark:hover:border-teal-700 cursor-pointer"
+            >
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-brand text-white shadow-md shadow-brand/25 dark:bg-teal-600">
+                    <GraduationCap size={24} />
+                  </div>
+                  <span className="rounded-full border border-teal-200 bg-teal-100/70 px-2.5 py-0.5 text-xs font-semibold text-brand dark:border-teal-800 dark:bg-teal-950/80 dark:text-teal-300">
+                    汉英双测
+                  </span>
+                </div>
+
+                <div>
+                  <h3 className="text-lg font-bold text-ink dark:text-slate-100">成果检测</h3>
+                  <p className="mt-1 text-xs leading-relaxed text-ink-muted dark:text-slate-400">
+                    四选一辨义选择测验与单词拼写默写，自动归纳易错词至错题本，高效查漏补缺。
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px] text-brand dark:text-teal-300">
+                  <span className="rounded-md bg-brand-soft/70 px-2 py-0.5 dark:bg-teal-950/60">📝 英汉互测</span>
+                  <span className="rounded-md bg-brand-soft/70 px-2 py-0.5 dark:bg-teal-950/60">🔤 拼写默写</span>
+                  <span className="rounded-md bg-brand-soft/70 px-2 py-0.5 dark:bg-teal-950/60">❌ 错题归集</span>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  setShowQuizModal(true)
+                }}
+                disabled={words.length === 0}
+                className="mt-5 inline-flex w-full items-center justify-center gap-2 rounded-xl bg-brand px-4 py-2.5 text-xs font-bold text-white shadow-sm transition-all hover:bg-brand-deep hover:shadow-brand/20 active:scale-[0.99] disabled:opacity-50 dark:bg-teal-600 dark:hover:bg-teal-500"
+              >
+                <span>成果检测</span>
+                <ArrowRight size={14} />
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ────────────────────────────────────────────────────────────────
+          第 2 层：生词本详细列表界面（支持点击空白/单词展开释义、零多余按键）
+         ──────────────────────────────────────────────────────────────── */}
+      {currentView === 'words' && (
+        <div className="space-y-4">
+          {/* 二级页面顶部导航栏 */}
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-line/70 pb-3 dark:border-slate-800">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setCurrentView('home')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink shadow-2xs hover:bg-surface-muted dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+              >
+                <ArrowLeft size={14} />
+                <span>返回总览首页</span>
+              </button>
+              <div className="h-4 w-px bg-line dark:bg-slate-800" />
+              <h2 className="text-base font-bold text-ink dark:text-slate-100">
+                生词本列表
+                <span className="ml-1.5 text-xs font-normal text-ink-muted dark:text-slate-400">
+                  (共 {words.length} 词)
+                </span>
+              </h2>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setCurrentView('analytics')
+                  void loadAnalytics()
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink shadow-2xs hover:bg-surface-muted dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+              >
+                <TrendingUp size={13} className="text-brand dark:text-teal-400" />
+                <span>记忆统计</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingWord(null)
+                  setShowAddModal(true)
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-1.5 text-xs font-semibold text-white shadow-sm hover:bg-brand-deep dark:bg-teal-600"
+              >
+                <Plus size={13} />
+                <span>添加生词</span>
+              </button>
+            </div>
+          </div>
+
+          {/* 艾宾浩斯阶段图表反向钻取筛选状态提示条 */}
+          {stageFilter !== null && (
+            <div className="flex items-center justify-between rounded-xl border border-brand/30 bg-brand/10 px-4 py-2.5 text-xs text-brand-deep shadow-2xs dark:border-teal-700/50 dark:bg-teal-950/40 dark:text-teal-200">
+              <div className="flex items-center gap-2">
+                <TrendingUp size={15} className="shrink-0 text-brand dark:text-teal-400" />
+                <span>
+                  当前按艾宾浩斯阶段筛选：<strong>{STAGE_NAMES[stageFilter] ?? `阶段 ${stageFilter}`}</strong>（匹配 <strong>{filteredWords.length}</strong> 词）
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setStageFilter(null)}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-semibold text-brand hover:bg-brand/20 dark:text-teal-300 dark:hover:bg-teal-800/40"
+              >
+                <span>清除阶段筛选</span>
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          {/* 筛选过滤与批量切换工具栏 */}
+          <div className="space-y-3">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              {/* 状态 Tabs（支持移动端单行横滑，桌面端整齐排列） */}
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar scroll-smooth rounded-lg border border-line bg-paper p-1 dark:border-slate-800 dark:bg-slate-900">
+                <button
+                  onClick={() => {
+                    setStageFilter(null)
+                    setTab('all')
+                  }}
+                  className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    tab === 'all' && stageFilter === null
+                      ? 'bg-surface text-ink shadow-sm dark:bg-slate-800 dark:text-slate-100'
+                      : 'text-ink-muted hover:text-ink dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  全部 ({derivedStats.total_count})
+                </button>
+                <button
+                  onClick={() => {
+                    setStageFilter(null)
+                    setTab('due')
+                  }}
+                  className={`shrink-0 flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    tab === 'due' && stageFilter === null
+                      ? 'bg-surface text-semantic-warn shadow-sm dark:bg-slate-800'
+                      : 'text-ink-muted hover:text-ink dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  <span>待复习</span>
+                  {derivedStats.due_today_count > 0 && (
+                    <span className="rounded-full bg-semantic-warn/15 px-1.5 py-0.2 text-[10px] font-bold text-semantic-warn">
+                      {derivedStats.due_today_count}
+                    </span>
+                  )}
+                </button>
+                <button
+                  onClick={() => {
+                    setStageFilter(null)
+                    setTab('learning')
+                  }}
+                  className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    tab === 'learning' && stageFilter === null
+                      ? 'bg-surface text-ink shadow-sm dark:bg-slate-800 dark:text-slate-100'
+                      : 'text-ink-muted hover:text-ink dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  学习中 ({derivedStats.learning_count})
+                </button>
+                <button
+                  onClick={() => {
+                    setStageFilter(null)
+                    setTab('mastered')
+                  }}
+                  className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    tab === 'mastered' && stageFilter === null
+                      ? 'bg-surface text-semantic-ok shadow-sm dark:bg-slate-800'
+                      : 'text-ink-muted hover:text-ink dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  已掌握 ({derivedStats.mastered_count})
+                </button>
+                <button
+                  onClick={() => {
+                    setStageFilter(null)
+                    setTab('mistakes')
+                  }}
+                  className={`shrink-0 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                    tab === 'mistakes' && stageFilter === null
+                      ? 'bg-surface text-semantic-danger shadow-sm dark:bg-slate-800'
+                      : 'text-ink-muted hover:text-ink dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  错题本 ({derivedStats.mistake_count})
+                </button>
+              </div>
+
+              {/* 右侧：全部分类 + 【批量处理按键】 + 搜索框 */}
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <div className="flex items-center gap-2 w-full sm:w-auto">
+                  <select
+                    value={selectedCategory}
+                    onChange={(e) => setSelectedCategory(e.target.value)}
+                    className="flex-1 sm:flex-initial rounded-lg border border-line bg-surface px-2.5 py-1.5 text-xs text-ink shadow-sm focus:border-brand focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+                  >
+                    <option value="all">全部分类</option>
+                    {derivedStats.categories.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsBatchMode((prev) => {
+                        const next = !prev
+                        if (!next) setSelectedIds([])
+                        return next
+                      })
+                    }}
+                    className={`flex-1 sm:flex-initial inline-flex items-center justify-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors ${
+                      isBatchMode
+                        ? 'border-brand bg-brand text-white shadow-sm dark:bg-teal-600'
+                        : 'border-line bg-surface text-ink hover:bg-surface-muted dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200'
+                    }`}
+                    title={isBatchMode ? '退出批量处理模式' : '进入批量处理，将复选框切换为多选操作'}
+                  >
+                    <CheckSquare size={13} />
+                    <span>{isBatchMode ? '退出批量' : '批量处理'}</span>
+                  </button>
+                </div>
+
+                <div className="relative w-full sm:w-56">
+                  <Search
+                    size={14}
+                    className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-ink-faint dark:text-slate-500"
+                  />
+                  <input
+                    type="text"
+                    placeholder="搜索单词 / 中文释义 / 助记..."
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    className="w-full rounded-lg border border-line bg-surface py-1.5 pl-8 pr-3 text-xs text-ink placeholder:text-ink-faint focus:border-brand focus:outline-none dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+                  />
+                  {searchQuery && (
+                    <button
+                      onClick={() => setSearchQuery('')}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-faint hover:text-ink dark:hover:text-slate-300"
+                    >
+                      <X size={12} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+
+            {/* 批量处理工具条 */}
+            {isBatchMode && (
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-brand/25 bg-brand-soft/70 p-3 sm:px-4 sm:py-2.5 text-xs text-brand animate-in fade-in dark:border-teal-800/50 dark:bg-teal-950/50 dark:text-teal-200">
+                <div className="flex items-center justify-between sm:justify-start gap-3 w-full sm:w-auto">
+                  <button
+                    type="button"
+                    onClick={toggleSelectAll}
+                    className="flex items-center gap-1.5 font-medium hover:opacity-80"
+                  >
+                    {selectedIds.length > 0 && selectedIds.length === filteredWords.length ? (
+                      <CheckSquare size={15} />
+                    ) : (
+                      <Square size={15} />
+                    )}
+                    <span>全选当前 ({filteredWords.length})</span>
+                  </button>
+                  <span className="text-[11px] text-ink-muted dark:text-slate-400">
+                    已选中 <strong className="text-brand dark:text-teal-300">{selectedIds.length}</strong> 个单词
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1.5 w-full sm:w-auto sm:flex sm:flex-wrap sm:items-center sm:gap-2">
+                  <button
+                    type="button"
+                    disabled={selectedIds.length === 0}
+                    onClick={() => setShowQuizModal(true)}
+                    className="rounded-lg border border-brand/30 bg-surface px-2.5 py-1.5 sm:px-3 sm:py-1 text-center font-medium text-brand hover:bg-surface-muted disabled:opacity-40 dark:bg-slate-900 dark:text-teal-300 text-2xs sm:text-xs"
+                  >
+                    针对所选测验
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedIds.length === 0}
+                    onClick={() => void handleBatchMastered(true)}
+                    className="rounded-lg border border-brand/30 bg-surface px-2.5 py-1.5 sm:px-3 sm:py-1 text-center font-medium text-brand hover:bg-surface-muted disabled:opacity-40 dark:bg-slate-900 dark:text-teal-300 text-2xs sm:text-xs"
+                  >
+                    标记已掌握
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedIds.length === 0}
+                    onClick={() => void handleBatchMastered(false)}
+                    className="rounded-lg border border-brand/30 bg-surface px-2.5 py-1.5 sm:px-3 sm:py-1 text-center font-medium text-brand hover:bg-surface-muted disabled:opacity-40 dark:bg-slate-900 dark:text-teal-300 text-2xs sm:text-xs"
+                  >
+                    设为学习中
+                  </button>
+                  <button
+                    type="button"
+                    disabled={selectedIds.length === 0}
+                    onClick={() => void handleBatchDelete()}
+                    className="rounded-lg border border-semantic-danger/30 bg-surface px-2.5 py-1.5 sm:px-3 sm:py-1 text-center font-medium text-semantic-danger hover:bg-semantic-danger/10 disabled:opacity-40 dark:bg-slate-900 text-2xs sm:text-xs"
+                  >
+                    批量删除
+                  </button>
                   {isAdmin && (
                     <button
                       type="button"
-                      onClick={() => handleOpenDistribute(group.dateKey)}
-                      className="inline-flex items-center gap-1 rounded-md border border-purple-200 bg-purple-50/80 px-2 py-0.5 text-[11px] font-medium text-purple-700 shadow-2xs hover:bg-purple-100 hover:border-purple-300 dark:border-purple-800/60 dark:bg-purple-950/40 dark:text-purple-300 dark:hover:bg-purple-900/60 transition-colors"
-                      title={`将 ${group.dateKey} (${group.words.length} 词) 一键分发给指定学员`}
+                      disabled={selectedIds.length === 0}
+                      onClick={() => handleOpenDistribute()}
+                      className="rounded-lg border border-purple-400/50 bg-purple-50 px-2.5 py-1.5 sm:px-3 sm:py-1 text-center font-medium text-purple-700 hover:bg-purple-100 disabled:opacity-40 dark:bg-purple-950/40 dark:text-purple-300 dark:hover:bg-purple-900/50 text-2xs sm:text-xs"
+                      title="管理员将所选单词分发给指定用户"
                     >
-                      <Send size={11} className="text-purple-600 dark:text-purple-400" />
-                      <span>分发该日生词</span>
+                      分发所选 ({selectedIds.length})
                     </button>
                   )}
-                  <span className="text-[11px] text-ink-faint hidden sm:inline">
-                    {isBatchMode ? '批量选择中' : '勾选复选框标记掌握'}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsBatchMode(false)
+                      setSelectedIds([])
+                    }}
+                    className={`${isAdmin ? 'col-span-1' : 'col-span-2'} sm:col-span-1 rounded-lg bg-brand/10 px-2.5 py-1.5 sm:py-1 text-center text-2xs sm:text-[11px] font-semibold text-brand hover:bg-brand/20 dark:text-teal-300`}
+                  >
+                    退出批量
+                  </button>
                 </div>
               </div>
+            )}
+          </div>
 
-              {/* 当日单词卡片列表 */}
-              <div className="divide-y divide-line rounded-xl border border-line bg-surface shadow-sm dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
-                {group.words.map((item) => {
-                  const isSelected = selectedIds.includes(item.id)
-                  const isExpanded = expandedIds.has(item.id)
-                  const isAudioPlaying = playingWord === item.word
-
-                  return (
-                    <div
-                      key={item.id}
-                      className={`group transition-colors ${
-                        item.mastered && !isBatchMode
-                          ? 'bg-surface/60 opacity-90'
-                          : isSelected && isBatchMode
-                            ? 'bg-brand-soft/30 dark:bg-teal-950/30'
-                            : 'hover:bg-surface-muted/40'
-                      }`}
-                    >
-                      <div className="flex flex-col gap-2 p-3.5 sm:flex-row sm:items-center sm:justify-between">
-                        {/* 左侧：单一复选框（批量模式下为选中，正常模式下为已掌握）+ 单词 + 发音 + 释义 */}
-                        <div className="flex items-start gap-3">
-                          {/* 合二为一的复选框 */}
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (isBatchMode) {
-                                toggleSelectOne(item.id)
-                              } else {
-                                void toggleMastered(item)
-                              }
-                            }}
-                            className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded border transition-colors ${
-                              isBatchMode
-                                ? isSelected
-                                  ? 'border-brand bg-brand text-white dark:bg-teal-600'
-                                  : 'border-line hover:border-brand dark:border-slate-700'
-                                : item.mastered
-                                  ? 'border-semantic-ok bg-semantic-ok text-white'
-                                  : 'border-line hover:border-brand dark:border-slate-700'
-                            }`}
-                            title={
-                              isBatchMode
-                                ? isSelected
-                                  ? '点击取消选择'
-                                  : '点击勾选此项'
-                                : item.mastered
-                                  ? '点击设为学习中'
-                                  : '点击勾选为已掌握'
-                            }
-                          >
-                            {isBatchMode
-                              ? isSelected && <Check size={12} strokeWidth={2.5} />
-                              : item.mastered && <Check size={12} strokeWidth={2.5} />}
-                          </button>
-
-                          <div className="space-y-1">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span
-                                className={`text-base font-bold tracking-tight transition-colors ${
-                                  item.mastered && !isBatchMode
-                                    ? 'text-ink-muted line-through dark:text-slate-500'
-                                    : 'text-ink dark:text-slate-100'
-                                }`}
-                              >
-                                {item.word}
-                              </span>
-
-                              {/* 真人发音朗读按钮 */}
-                              <button
-                                type="button"
-                                onClick={() => handlePlayWord(item.word)}
-                                className={`rounded p-1 transition-colors ${
-                                  isAudioPlaying
-                                    ? 'bg-brand text-white dark:bg-teal-500'
-                                    : 'text-ink-muted hover:bg-brand-soft hover:text-brand dark:hover:bg-teal-950 dark:hover:text-teal-300'
-                                }`}
-                                title="真人发音朗读"
-                              >
-                                <Volume2 size={14} className={isAudioPlaying ? 'animate-pulse' : ''} />
-                              </button>
-
-                              {/* 音标 */}
-                              {item.phonetic && (
-                                <span className="font-mono text-xs text-ink-muted dark:text-slate-400">
-                                  {item.phonetic}
-                                </span>
-                              )}
-
-                              {/* 分类标签 */}
-                              <span className="rounded bg-surface-muted px-1.5 py-0.5 text-[11px] font-medium text-ink-soft dark:bg-slate-800 dark:text-slate-300">
-                                {item.category}
-                              </span>
-
-                              {/* 艾宾浩斯复习状态 */}
-                              {item.mastered ? (
-                                <span className="inline-flex items-center gap-1 rounded bg-semantic-ok/10 px-1.5 py-0.5 text-[10px] font-medium text-semantic-ok">
-                                  <CheckCircle2 size={11} />
-                                  已掌握
-                                </span>
-                              ) : (
-                                <span className="inline-flex items-center gap-1 rounded bg-brand-soft/70 px-1.5 py-0.5 text-[10px] font-medium text-brand dark:bg-teal-950/70 dark:text-teal-300">
-                                  阶段 {item.mastery_level}/5
-                                  {item.review_count > 0 && ` · 练过${item.review_count}次`}
-                                </span>
-                              )}
-
-                              {/* 错词标记 */}
-                              {item.mistake_count > 0 && (
-                                <span className="rounded bg-semantic-danger/10 px-1.5 py-0.5 text-[10px] font-medium text-semantic-danger">
-                                  错 {item.mistake_count} 次
-                                </span>
-                              )}
-                            </div>
-
-                            {/* 中文释义 */}
-                            <p className="text-xs text-ink-soft dark:text-slate-300">{item.translation}</p>
-                          </div>
-                        </div>
-
-                        {/* 右侧：展开详情 + 编辑 + 删除 */}
-                        <div className="flex items-center gap-1 pl-8 sm:pl-0">
-                          <button
-                            onClick={() => toggleExpand(item.id)}
-                            className="flex items-center gap-1 rounded px-2 py-1 text-xs text-ink-muted hover:bg-surface-muted hover:text-ink dark:text-slate-400 dark:hover:bg-slate-800"
-                          >
-                            <span>{isExpanded ? '收起详情' : '释义与例句'}</span>
-                            {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                          </button>
-
-                          <button
-                            onClick={() => {
-                              setEditingWord(item)
-                              setShowAddModal(true)
-                            }}
-                            className="rounded p-1.5 text-ink-muted hover:bg-surface-muted hover:text-ink dark:hover:bg-slate-800"
-                            title="编辑"
-                          >
-                            <Pencil size={13} />
-                          </button>
-
-                          <button
-                            onClick={() => void handleDeleteOne(item.id, item.word)}
-                            className="rounded p-1.5 text-ink-muted hover:bg-semantic-danger/10 hover:text-semantic-danger dark:hover:bg-red-950/40"
-                            title="删除"
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* 展开区域：英英释义 & 例句中文意思 */}
-                      {isExpanded && (
-                        <div className="border-t border-line/60 bg-paper/60 px-3.5 sm:px-9 py-3 text-xs text-ink-soft dark:border-slate-800/60 dark:bg-slate-800/40">
-                          <div className="space-y-2.5">
-                            {/* 1. 英英释义 */}
-                            {item.definition_en ? (
-                              <div className="flex items-start gap-2">
-                                <span className="shrink-0 rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
-                                  英英释义
-                                </span>
-                                <p className="pt-0.5 leading-relaxed text-ink dark:text-slate-200">
-                                  {item.definition_en}
-                                </p>
-                              </div>
-                            ) : null}
-
-                            {/* 2. 常见词性转化 */}
-                            {item.word_forms && item.word_forms.length > 0 ? (
-                              <div className="flex items-start gap-2">
-                                <span className="shrink-0 rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-semibold text-blue-700 dark:bg-blue-950/60 dark:text-blue-300">
-                                  词性转化
-                                </span>
-                                <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                                  {item.word_forms.map((wf, wfIdx) => (
-                                    <span
-                                      key={wfIdx}
-                                      className="inline-flex items-center gap-1 rounded-md border border-line/80 bg-surface px-2 py-0.5 text-xs text-ink shadow-2xs dark:border-slate-800 dark:bg-slate-800"
-                                    >
-                                      <span className="font-mono text-[10px] font-semibold text-brand dark:text-teal-300">
-                                        {wf.pos}
-                                      </span>
-                                      <span className="font-semibold text-ink dark:text-slate-100">{wf.word}</span>
-                                      <span className="text-[11px] text-ink-muted dark:text-slate-400">({wf.tran})</span>
-                                    </span>
-                                  ))}
-                                </div>
-                              </div>
-                            ) : null}
-
-                            {/* 3. 例句与中文意思 */}
-                            {item.example_en ? (
-                              <div className="space-y-1">
-                                <div className="flex items-start gap-2">
-                                  <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-                                    例句
-                                  </span>
-                                  <div className="flex-1 pt-0.5">
-                                    <p className="font-medium leading-relaxed text-ink dark:text-slate-100">
-                                      {item.example_en}
-                                    </p>
-                                    {item.example_zh && (
-                                      <p className="mt-1 text-ink-muted dark:text-slate-400">
-                                        <span className="font-medium text-ink-soft dark:text-slate-300">中文：</span>
-                                        {item.example_zh}
-                                      </p>
-                                    )}
-                                  </div>
-                                </div>
-                              </div>
-                            ) : null}
-
-                            {/* 3. 自定义助记（过滤系统生成的Word笔记，仅保留用户手写助记） */}
-                            {item.mnemonic && !item.mnemonic.startsWith('Word 笔记:') && (
-                              <div className="flex items-start gap-2 pt-0.5">
-                                <span className="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/50 dark:text-amber-300">
-                                  💡 助记技巧
-                                </span>
-                                <span className="pt-0.5 text-ink-muted dark:text-slate-300">{item.mnemonic}</span>
-                              </div>
-                            )}
-
-                            {/* 4. 如果缺少英英释义、双语例句或词性转化，提供一键联网智能补全 */}
-                            {(!item.definition_en || !item.example_zh || !item.word_forms || item.word_forms.length === 0) && (
-                              <div className="pt-1">
-                                <button
-                                  type="button"
-                                  onClick={() => void handleEnrichWord(item.id)}
-                                  disabled={enrichingId === item.id}
-                                  className="inline-flex items-center gap-1 rounded-md bg-brand/10 px-2.5 py-1 text-[11px] font-medium text-brand hover:bg-brand/20 disabled:opacity-50 dark:bg-teal-900/40 dark:text-teal-300"
-                                >
-                                  {enrichingId === item.id ? (
-                                    <Loader2 size={12} className="animate-spin" />
-                                  ) : (
-                                    <Sparkles size={12} />
-                                  )}
-                                  自动补全释义、例句与常见词性转化
-                                </button>
-                              </div>
-                            )}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )
-                })}
+          {/* 单词列表区（按日期归类） */}
+          {loading ? (
+            <div className="flex h-60 items-center justify-center">
+              <Loader2 size={24} className="animate-spin text-ink-faint" />
+            </div>
+          ) : filteredWords.length === 0 ? (
+            <div className="rounded-2xl border border-dashed border-line bg-surface p-12 text-center dark:border-slate-800 dark:bg-slate-900">
+              <BookOpen size={36} className="mx-auto text-ink-faint dark:text-slate-600" />
+              <p className="mt-3 text-sm font-medium text-ink dark:text-slate-200">
+                {words.length === 0 ? '生词本还是空的，快来添加单词吧！' : '没有符合筛选条件的单词'}
+              </p>
+              <p className="mt-1 text-xs text-ink-muted dark:text-slate-400">
+                随时添加你不认识的英文生词，并开启成果测验与智能复习。
+              </p>
+              <div className="mt-5 flex justify-center gap-2">
+                <button
+                  onClick={() => {
+                    setEditingWord(null)
+                    setShowAddModal(true)
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-brand px-3.5 py-2 text-xs font-medium text-white shadow-sm hover:bg-brand-deep dark:bg-teal-600"
+                >
+                  <Plus size={14} />
+                  添加生词
+                </button>
+                <button
+                  onClick={() => setShowBatchModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3.5 py-2 text-xs font-medium text-ink hover:bg-surface-muted dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+                >
+                  批量导入
+                </button>
+                <button
+                  onClick={() => setShowWordModal(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300/80 bg-amber-50/60 px-3.5 py-2 text-xs font-medium text-amber-900 shadow-sm hover:bg-amber-100 dark:border-amber-700/60 dark:bg-amber-950/30 dark:text-amber-200"
+                >
+                  <FileText size={14} className="text-amber-600 dark:text-amber-400" />
+                  导入 Word
+                </button>
               </div>
             </div>
-          ))}
+          ) : (
+            <div className="space-y-6">
+              {/* 按日期分组渲染 */}
+              {groupedWords.map((group) => (
+                <div key={group.dateKey} className="space-y-2">
+                  {/* 日期分类标题栏（去除多余的分发按钮，由顶栏统一调度） */}
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 px-1 text-xs font-semibold text-ink-muted dark:text-slate-400">
+                    <div className="flex items-center gap-1.5">
+                      <CalendarDays size={14} className="text-brand dark:text-teal-300" />
+                      <span className="text-ink dark:text-slate-200">{group.title}</span>
+                      <span className="rounded-full bg-surface-muted px-2 py-0.2 text-[10px] font-normal text-ink-soft dark:bg-slate-800">
+                        {group.words.length} 词
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-[11px] text-ink-faint">
+                        {isBatchMode ? '批量选择中' : '点击单词或卡片任意处展开释义'}
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 当日单词卡片列表 */}
+                  <div className="divide-y divide-line rounded-xl border border-line bg-surface shadow-sm dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900">
+                    {group.words.map((item) => {
+                      const isSelected = selectedIds.includes(item.id)
+                      const isExpanded = expandedIds.has(item.id)
+                      const isAudioPlaying = playingWord === item.word
+
+                      return (
+                        <div
+                          key={item.id}
+                          className={`group transition-colors ${
+                            item.mastered && !isBatchMode
+                              ? 'bg-surface/60 opacity-90'
+                              : isSelected && isBatchMode
+                                ? 'bg-brand-soft/30 dark:bg-teal-950/30'
+                                : 'hover:bg-surface-muted/40'
+                          }`}
+                        >
+                          {/* 卡片行整体支持点击展开释义 */}
+                          <div
+                            onClick={() => toggleExpand(item.id)}
+                            className="flex flex-col gap-2 p-3.5 sm:flex-row sm:items-center sm:justify-between cursor-pointer"
+                            title="点击展开释义与例句"
+                          >
+                            {/* 左侧：单一复选框 + 单词 + 发音 + 释义 */}
+                            <div className="flex items-start gap-3">
+                              {/* 复选框：阻止事件冒泡 */}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  if (isBatchMode) {
+                                    toggleSelectOne(item.id)
+                                  } else {
+                                    void toggleMastered(item)
+                                  }
+                                }}
+                                className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded border transition-colors ${
+                                  isBatchMode
+                                    ? isSelected
+                                      ? 'border-brand bg-brand text-white dark:bg-teal-600'
+                                      : 'border-line hover:border-brand dark:border-slate-700'
+                                    : item.mastered
+                                      ? 'border-semantic-ok bg-semantic-ok text-white'
+                                      : 'border-line hover:border-brand dark:border-slate-700'
+                                }`}
+                                title={
+                                  isBatchMode
+                                    ? isSelected
+                                      ? '点击取消选择'
+                                      : '点击勾选此项'
+                                    : item.mastered
+                                      ? '点击设为学习中'
+                                      : '点击勾选为已掌握'
+                                }
+                              >
+                                {isBatchMode
+                                  ? isSelected && <Check size={12} strokeWidth={2.5} />
+                                  : item.mastered && <Check size={12} strokeWidth={2.5} />}
+                              </button>
+
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  {/* 单词文本点击同样支持展开 */}
+                                  <span
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      toggleExpand(item.id)
+                                    }}
+                                    className={`text-base font-bold tracking-tight transition-colors cursor-pointer ${
+                                      item.mastered && !isBatchMode
+                                        ? 'text-ink-muted line-through dark:text-slate-500'
+                                        : 'text-ink dark:text-slate-100'
+                                    }`}
+                                  >
+                                    {item.word}
+                                  </span>
+
+                                  {/* 真人发音朗读按钮 */}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation()
+                                      handlePlayWord(item.word)
+                                    }}
+                                    className={`rounded p-1 transition-colors ${
+                                      isAudioPlaying
+                                        ? 'bg-brand text-white dark:bg-teal-500'
+                                        : 'text-ink-muted hover:bg-brand-soft hover:text-brand dark:hover:bg-teal-950 dark:hover:text-teal-300'
+                                    }`}
+                                    title="真人发音朗读"
+                                  >
+                                    <Volume2 size={14} className={isAudioPlaying ? 'animate-pulse' : ''} />
+                                  </button>
+
+                                  {/* 音标 */}
+                                  {item.phonetic && (
+                                    <span className="font-mono text-xs text-ink-muted dark:text-slate-400">
+                                      {item.phonetic}
+                                    </span>
+                                  )}
+
+                                  {/* 分类标签 */}
+                                  <span className="rounded bg-surface-muted px-1.5 py-0.5 text-[11px] font-medium text-ink-soft dark:bg-slate-800 dark:text-slate-300">
+                                    {item.category}
+                                  </span>
+
+                                  {/* 艾宾浩斯复习状态 */}
+                                  {item.mastered ? (
+                                    <span className="inline-flex items-center gap-1 rounded bg-semantic-ok/10 px-1.5 py-0.5 text-[10px] font-medium text-semantic-ok">
+                                      <CheckCircle2 size={11} />
+                                      已掌握
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 rounded bg-brand-soft/70 px-1.5 py-0.5 text-[10px] font-medium text-brand dark:bg-teal-950/70 dark:text-teal-300">
+                                      阶段 {item.mastery_level}/5
+                                      {item.review_count > 0 && ` · 练过${item.review_count}次`}
+                                    </span>
+                                  )}
+
+                                  {/* 错词标记 */}
+                                  {item.mistake_count > 0 && (
+                                    <span className="rounded bg-semantic-danger/10 px-1.5 py-0.5 text-[10px] font-medium text-semantic-danger">
+                                      错 {item.mistake_count} 次
+                                    </span>
+                                  )}
+                                </div>
+
+                                {/* 中文释义 */}
+                                <p className="text-xs text-ink-soft dark:text-slate-300">{item.translation}</p>
+                              </div>
+                            </div>
+
+                            {/* 右侧：展开详情 + 编辑 + 删除 */}
+                            <div className="flex items-center gap-1 pl-8 sm:pl-0">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  toggleExpand(item.id)
+                                }}
+                                className="whitespace-nowrap shrink-0 flex items-center gap-1 rounded px-2 py-1 text-xs text-ink-muted hover:bg-surface-muted hover:text-ink dark:text-slate-400 dark:hover:bg-slate-800"
+                              >
+                                <span>{isExpanded ? '收起详情' : '释义与例句'}</span>
+                                {isExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  setEditingWord(item)
+                                  setShowAddModal(true)
+                                }}
+                                className="rounded p-1.5 text-ink-muted hover:bg-surface-muted hover:text-ink dark:hover:bg-slate-800"
+                                title="编辑"
+                              >
+                                <Pencil size={13} />
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  void handleDeleteOne(item.id, item.word)
+                                }}
+                                className="rounded p-1.5 text-ink-muted hover:bg-semantic-danger/10 hover:text-semantic-danger dark:hover:bg-red-950/40"
+                                title="删除"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* 展开区域：英英释义 & 例句中文意思 */}
+                          {isExpanded && (
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="border-t border-line/60 bg-paper/60 px-3.5 sm:px-9 py-3 text-xs text-ink-soft dark:border-slate-800/60 dark:bg-slate-800/40"
+                            >
+                              <div className="space-y-2.5">
+                                {/* 1. 英英释义 */}
+                                {item.definition_en ? (
+                                  <div className="flex items-start gap-2">
+                                    <span className="shrink-0 rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                                      英英释义
+                                    </span>
+                                    <p className="pt-0.5 leading-relaxed text-ink dark:text-slate-200">
+                                      {item.definition_en}
+                                    </p>
+                                  </div>
+                                ) : null}
+
+                                {/* 2. 常见词性转化 */}
+                                {item.word_forms && item.word_forms.length > 0 ? (
+                                  <div className="flex items-start gap-2">
+                                    <span className="shrink-0 rounded bg-blue-50 px-1.5 py-0.5 text-[11px] font-semibold text-blue-700 dark:bg-blue-950/60 dark:text-blue-300">
+                                      词性转化
+                                    </span>
+                                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                      {item.word_forms.map((wf, wfIdx) => (
+                                        <span
+                                          key={wfIdx}
+                                          className="inline-flex items-center gap-1 rounded-md border border-line/80 bg-surface px-2 py-0.5 text-xs text-ink shadow-2xs dark:border-slate-800 dark:bg-slate-800"
+                                        >
+                                          <span className="font-mono text-[10px] font-semibold text-brand dark:text-teal-300">
+                                            {wf.pos}
+                                          </span>
+                                          <span className="font-semibold text-ink dark:text-slate-100">{wf.word}</span>
+                                          <span className="text-[11px] text-ink-muted dark:text-slate-400">({wf.tran})</span>
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </div>
+                                ) : null}
+
+                                {/* 3. 例句与中文意思 */}
+                                {item.example_en ? (
+                                  <div className="space-y-1">
+                                    <div className="flex items-start gap-2">
+                                      <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                                        例句
+                                      </span>
+                                      <div className="flex-1 pt-0.5">
+                                        <p className="font-medium leading-relaxed text-ink dark:text-slate-100">
+                                          {item.example_en}
+                                        </p>
+                                        {item.example_zh && (
+                                          <p className="mt-1 text-ink-muted dark:text-slate-400">
+                                            <span className="font-medium text-ink-soft dark:text-slate-300">中文：</span>
+                                            {item.example_zh}
+                                          </p>
+                                        )}
+                                      </div>
+                                    </div>
+                                  </div>
+                                ) : null}
+
+                                {/* 3. 自定义助记 */}
+                                {item.mnemonic && !item.mnemonic.startsWith('Word 笔记:') && (
+                                  <div className="flex items-start gap-2 pt-0.5">
+                                    <span className="shrink-0 rounded bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/50 dark:text-amber-300">
+                                      💡 助记技巧
+                                    </span>
+                                    <span className="pt-0.5 text-ink-muted dark:text-slate-300">{item.mnemonic}</span>
+                                  </div>
+                                )}
+
+                                {/* 4. 自动补全 */}
+                                {(!item.definition_en || !item.example_zh || !item.word_forms || item.word_forms.length === 0) && (
+                                  <div className="pt-1">
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleEnrichWord(item.id)}
+                                      disabled={enrichingId === item.id}
+                                      className="inline-flex items-center gap-1 rounded-md bg-brand/10 px-2.5 py-1 text-[11px] font-medium text-brand hover:bg-brand/20 disabled:opacity-50 dark:bg-teal-900/40 dark:text-teal-300"
+                                    >
+                                      {enrichingId === item.id ? (
+                                        <Loader2 size={12} className="animate-spin" />
+                                      ) : (
+                                        <Sparkles size={12} />
+                                      )}
+                                      自动补全释义、例句与常见词性转化
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
-      </>
+
+      {/* ────────────────────────────────────────────────────────────────
+          第 3 层：艾宾浩斯智能记忆与背词统计界面
+         ──────────────────────────────────────────────────────────────── */}
+      {currentView === 'analytics' && (
+        <div className="space-y-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between border-b border-line/70 pb-3 dark:border-slate-800">
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={() => setCurrentView('home')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink shadow-2xs hover:bg-surface-muted dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+              >
+                <ArrowLeft size={14} />
+                <span>返回总览首页</span>
+              </button>
+              <div className="h-4 w-px bg-line dark:bg-slate-800" />
+              <h2 className="text-base font-bold text-ink dark:text-slate-100">
+                艾宾浩斯智能记忆与背词统计
+              </h2>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setCurrentView('words')}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink shadow-2xs hover:bg-surface-muted dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200"
+              >
+                <BookOpen size={13} />
+                <span>生词本列表</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void loadAnalytics()}
+                disabled={loadingAnalytics}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-ink-muted hover:text-ink dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400"
+              >
+                <RotateCcw size={12} className={loadingAnalytics ? 'animate-spin' : ''} />
+                <span>刷新图表</span>
+              </button>
+            </div>
+          </div>
+
+          {loadingAnalytics && !analyticsData ? (
+            <div className="flex h-64 flex-col items-center justify-center gap-3">
+              <Loader2 className="animate-spin text-brand dark:text-teal-400" size={32} />
+              <p className="text-xs text-ink-muted dark:text-slate-400">正在生成艾宾浩斯记忆模型与天数统计图表...</p>
+            </div>
+          ) : analyticsError && !analyticsData ? (
+            <div className="flex h-64 flex-col items-center justify-center gap-3 rounded-2xl border border-rose-200 bg-rose-50/50 p-6 text-center dark:border-rose-900/60 dark:bg-rose-950/20">
+              <p className="text-sm font-semibold text-rose-700 dark:text-rose-400">
+                数据加载未完成或请求超时
+              </p>
+              <p className="text-xs text-ink-muted dark:text-slate-400 max-w-sm">
+                {analyticsError}
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadAnalytics()}
+                disabled={loadingAnalytics}
+                className="mt-2 inline-flex items-center gap-2 rounded-xl bg-brand px-4 py-2 text-xs font-semibold text-white shadow-sm hover:bg-brand-deep dark:bg-teal-600"
+              >
+                <RotateCcw size={14} className={loadingAnalytics ? 'animate-spin' : ''} />
+                <span>重新加载数据与图表</span>
+              </button>
+            </div>
+          ) : analyticsData ? (
+            <VocabularyAnalyticsView
+              data={analyticsData}
+              onStartReview={() => setShowQuizModal(true)}
+              onFilterStageWords={(stage) => {
+                setStageFilter(stage)
+                setTab('all')
+                setCurrentView('words')
+              }}
+            />
+          ) : (
+            <div className="flex h-64 flex-col items-center justify-center gap-3 rounded-2xl border border-line bg-surface p-6 text-center dark:border-slate-800 dark:bg-slate-900">
+              <p className="text-xs text-ink-muted dark:text-slate-400">正在准备艾宾浩斯记忆模型数据...</p>
+              <button
+                type="button"
+                onClick={() => void loadAnalytics()}
+                className="inline-flex items-center gap-2 rounded-xl bg-brand px-4 py-2 text-xs font-semibold text-white hover:bg-brand-deep"
+              >
+                <RotateCcw size={14} />
+                <span>立即加载统计图表</span>
+              </button>
+            </div>
+          )}
+        </div>
       )}
 
       {/* 弹窗 1：添加 / 编辑单词 */}
       {showAddModal && (
         <WordEditModal
           initial={editingWord}
-          categories={stats?.categories ?? ['默认']}
+          categories={derivedStats.categories}
           onClose={() => {
             setShowAddModal(false)
             setEditingWord(null)
@@ -1207,7 +1563,7 @@ export function WordsView({ isAdmin: propIsAdmin }: { isAdmin?: boolean } = {}) 
       {/* 弹窗 2：批量导入生词 */}
       {showBatchModal && (
         <BatchImportModal
-          categories={stats?.categories ?? ['默认']}
+          categories={derivedStats.categories}
           onClose={() => setShowBatchModal(false)}
           onImported={() => {
             setShowBatchModal(false)
@@ -1219,7 +1575,7 @@ export function WordsView({ isAdmin: propIsAdmin }: { isAdmin?: boolean } = {}) 
       {/* 弹窗 2.5：Word 文档黄色高亮生词导入 */}
       {showWordModal && (
         <WordImportModal
-          categories={stats?.categories ?? ['默认', '阅读积累']}
+          categories={derivedStats.categories}
           onClose={() => setShowWordModal(false)}
           onImported={() => {
             setShowWordModal(false)
@@ -1234,10 +1590,7 @@ export function WordsView({ isAdmin: propIsAdmin }: { isAdmin?: boolean } = {}) 
         <QuizModal
           allWords={words}
           selectedWords={words.filter((w) => selectedIds.includes(w.id))}
-          dueWords={words.filter((w) => {
-            const now = new Date().toISOString()
-            return !w.mastered && (!w.next_review_at || w.next_review_at <= now)
-          })}
+          dueWords={words.filter((w) => isWordDueToday(w))}
           mistakeWords={words.filter((w) => w.mistake_count > 0)}
           onClose={() => {
             setShowQuizModal(false)
@@ -1262,7 +1615,7 @@ export function WordsView({ isAdmin: propIsAdmin }: { isAdmin?: boolean } = {}) 
         <DistributeVocabularyModal
           words={words}
           selectedWordIds={selectedIds}
-          categories={stats?.categories ?? ['默认']}
+          categories={derivedStats.categories}
           initialDate={distributeInitialDate}
           onClose={() => {
             setShowDistributeModal(false)
@@ -1917,8 +2270,12 @@ function WordEditModal({
   const [error, setError] = useState('')
 
   const handleLookup = async () => {
-    const w = word.trim()
-    if (!w) return
+    const raw = word.trim()
+    if (!raw) return
+    const w = lemmatizeWord(raw)
+    if (w !== raw) {
+      setWord(w)
+    }
     try {
       setLookingUp(true)
       const res = await api.lookupDict(w)
@@ -1958,9 +2315,11 @@ function WordEditModal({
       return
     }
 
+    const rawWord = word.trim()
+    const cleanWord = initial ? rawWord : lemmatizeWord(rawWord)
     const cat = (newCat.trim() || category.trim() || '默认').trim()
     const payload: VocabularyWordPayload = {
-      word: word.trim(),
+      word: cleanWord,
       phonetic: phonetic.trim() || null,
       translation: translation.trim(),
       definition_en: definitionEn.trim() || null,
@@ -2030,6 +2389,11 @@ function WordEditModal({
                 placeholder="如 ubiquitous"
                 value={word}
                 onChange={(e) => setWord(e.target.value)}
+                onBlur={() => {
+                  if (!initial && word.trim()) {
+                    setWord(lemmatizeWord(word.trim()))
+                  }
+                }}
                 className="mt-1 w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-xs text-ink focus:border-brand focus:outline-none dark:border-slate-800 dark:bg-slate-800 dark:text-slate-100"
               />
             </div>
@@ -2239,8 +2603,9 @@ function BatchImportModal({
       }
 
       if (word) {
+        const lemma = lemmatizeWord(word)
         list.push({
-          word,
+          word: lemma,
           phonetic,
           translation: translation || '待补充释义',
           category,
@@ -2398,7 +2763,7 @@ function WordImportModal({
       if (!res.words || res.words.length === 0) {
         setError('未在文档中识别到黄色高亮标注的生词，请确认 Word 中的高亮颜色为黄色')
       } else {
-        setParsedWords(res.words.map((w) => ({ ...w, selected: true })))
+        setParsedWords(res.words.map((w) => ({ ...w, word: lemmatizeWord(w.word), selected: true })))
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : '解析 Word 文档失败')

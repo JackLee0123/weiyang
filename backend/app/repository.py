@@ -9,6 +9,7 @@ from sqlalchemy.orm import Session
 
 from . import models, schemas
 from .models import now_utc
+from .services.lemmatizer import lemmatize_word
 from .services.timetable import resolve_weeks
 
 
@@ -1065,7 +1066,10 @@ def _serialize_vocab_payload(d: dict) -> dict:
 
 
 def create_vocabulary_word(db: Session, user_id: int, data: schemas.VocabularyWordCreate) -> models.VocabularyWord:
-    payload = _serialize_vocab_payload(data.model_dump())
+    dump = data.model_dump()
+    if dump.get("word"):
+        dump["word"] = lemmatize_word(dump["word"])
+    payload = _serialize_vocab_payload(dump)
     item = models.VocabularyWord(user_id=user_id, **payload)
     db.add(item)
     db.commit()
@@ -1078,7 +1082,10 @@ def create_vocabulary_words_batch(
 ) -> list[models.VocabularyWord]:
     created = []
     for d in words_data:
-        payload = _serialize_vocab_payload(d.model_dump())
+        dump = d.model_dump()
+        if dump.get("word"):
+            dump["word"] = lemmatize_word(dump["word"])
+        payload = _serialize_vocab_payload(dump)
         item = models.VocabularyWord(user_id=user_id, **payload)
         db.add(item)
         created.append(item)
@@ -1152,11 +1159,17 @@ def record_vocabulary_review(
     word.last_reviewed_at = now
 
     if result in ("correct", "remembered"):
-        word.mastery_level = min(5, word.mastery_level + 1)
         if word.mastery_level >= 5:
             word.mastered = True
-        interval_idx = min(word.mastery_level, len(EBBINGHAUS_INTERVALS_DAYS) - 1)
-        interval_days = EBBINGHAUS_INTERVALS_DAYS[interval_idx]
+            interval_days = EBBINGHAUS_INTERVALS_DAYS[-1]  # 30 天
+        else:
+            word.mastery_level += 1
+            if word.mastery_level >= 5:
+                # 进入阶段 5 (15天深度强化)，待下一次复习正确后再置为永久掌握
+                interval_days = EBBINGHAUS_INTERVALS_DAYS[4]  # 15 天
+            else:
+                interval_idx = min(max(0, word.mastery_level - 1), len(EBBINGHAUS_INTERVALS_DAYS) - 1)
+                interval_days = EBBINGHAUS_INTERVALS_DAYS[interval_idx]
         word.next_review_at = now + timedelta(days=interval_days)
     elif result == "fuzzy":
         word.next_review_at = now + timedelta(days=1)
@@ -1353,7 +1366,7 @@ def get_vocabulary_analytics(db: Session, user_id: int) -> schemas.VocabularyAna
             schemas.UpcomingReviewItem(
                 date=target_d_str,
                 day_name=f"{name_lbl} ({target_d.month}/{target_d.day})",
-                count=due_forecast_map.get(target_d_str, 0),
+                count=due_today_words if i == 0 else due_forecast_map.get(target_d_str, 0),
                 is_today=(i == 0),
             )
         )

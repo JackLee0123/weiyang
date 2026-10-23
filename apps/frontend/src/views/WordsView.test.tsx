@@ -138,23 +138,40 @@ describe('WordsView', () => {
     })
   })
 
-  it('renders header, stats dashboard and words list', async () => {
+  it('renders header, stats dashboard and Baicizhan hero card on Layer 1, then enters Layer 2 on 继续学习', async () => {
     render(<WordsView />)
 
     expect(screen.getByText('背单词')).toBeInTheDocument()
     expect(screen.getByText('艾宾浩斯智能记忆')).toBeInTheDocument()
 
+    // Layer 1 Dashboard Stats
+    expect(screen.getByText('词汇总量')).toBeInTheDocument()
+    expect(screen.getByText('今日待复习')).toBeInTheDocument()
+    expect(screen.getByText('已掌握词汇')).toBeInTheDocument()
+    expect(screen.getByText('错题重难点')).toBeInTheDocument()
+
+    // Baicizhan-styled Hero Card
+    expect(screen.getByText('今日背词与复习任务')).toBeInTheDocument()
+    expect(screen.getByText('继续学习')).toBeInTheDocument()
+
+    // On Layer 1 (图1), word list items are not rendered yet
+    expect(screen.queryByText('ephemeral')).not.toBeInTheDocument()
+
+    // Click "继续学习" to enter Layer 2 (图2)
+    fireEvent.click(screen.getByRole('button', { name: /继续学习/ }))
+
+    // Layer 2 is now shown with back button and word cards
     await waitFor(() => {
+      expect(screen.getByText('返回总览首页')).toBeInTheDocument()
       expect(screen.getByText('ephemeral')).toBeInTheDocument()
       expect(screen.getByText('adj. 短暂的，瞬息的')).toBeInTheDocument()
       expect(screen.getByText('resilience')).toBeInTheDocument()
     })
 
-    // Check stats display
-    expect(screen.getByText('词汇总量')).toBeInTheDocument()
-    expect(screen.getByText('今日待复习')).toBeInTheDocument()
-    expect(screen.getByText('已掌握词汇')).toBeInTheDocument()
-    expect(screen.getByText('错题重难点')).toBeInTheDocument()
+    // Click "返回总览首页" to navigate back to Layer 1
+    fireEvent.click(screen.getByText('返回总览首页'))
+    expect(screen.getByText('今日背词与复习任务')).toBeInTheDocument()
+    expect(screen.queryByText('ephemeral')).not.toBeInTheDocument()
   })
 
   it('supports toggling mastered checkbox', async () => {
@@ -164,7 +181,7 @@ describe('WordsView', () => {
       mastery_level: 5,
     })
 
-    render(<WordsView />)
+    render(<WordsView initialView="words" />)
 
     await waitFor(() => {
       expect(screen.getByText('ephemeral')).toBeInTheDocument()
@@ -225,10 +242,10 @@ describe('WordsView', () => {
     render(<WordsView />)
 
     await waitFor(() => {
-      expect(screen.getByText('成果检测')).toBeInTheDocument()
+      expect(screen.getAllByText('成果检测').length).toBeGreaterThan(0)
     })
 
-    fireEvent.click(screen.getByText('成果检测'))
+    fireEvent.click(screen.getAllByText('成果检测')[0])
 
     expect(screen.getByText('成果自测设置')).toBeInTheDocument()
     expect(screen.getByText(/英译汉/)).toBeInTheDocument()
@@ -252,7 +269,7 @@ describe('WordsView', () => {
   })
 
   it('groups words by date and toggles batch mode', async () => {
-    render(<WordsView />)
+    render(<WordsView initialView="words" />)
 
     await waitFor(() => {
       expect(screen.getByText('ephemeral')).toBeInTheDocument()
@@ -282,10 +299,10 @@ describe('WordsView', () => {
     render(<WordsView />)
 
     await waitFor(() => {
-      expect(screen.getByText('成果检测')).toBeInTheDocument()
+      expect(screen.getAllByText('成果检测').length).toBeGreaterThan(0)
     })
 
-    fireEvent.click(screen.getByText('成果检测'))
+    fireEvent.click(screen.getAllByText('成果检测')[0])
     fireEvent.click(screen.getByRole('button', { name: /英译汉/ }))
     fireEvent.click(screen.getByRole('button', { name: '开始测验' }))
 
@@ -399,7 +416,7 @@ describe('WordsView', () => {
   })
 
   it('displays English definition and example with Chinese translation when expanded', async () => {
-    render(<WordsView />)
+    render(<WordsView initialView="words" />)
 
     await waitFor(() => {
       expect(screen.getByText('ephemeral')).toBeInTheDocument()
@@ -424,14 +441,80 @@ describe('WordsView', () => {
     expect(screen.getByText(/现代社会的名声往往是短暂的/)).toBeInTheDocument()
   })
 
-  it('switches to Ebbinghaus smart memory and learning streak analytics view', async () => {
-    render(<WordsView />)
+  it('toggles expansion when clicking on the word itself', async () => {
+    render(<WordsView initialView="words" />)
 
     await waitFor(() => {
       expect(screen.getByText('ephemeral')).toBeInTheDocument()
     })
 
-    // Click the analytics tab
+    // Click directly on the word "ephemeral"
+    fireEvent.click(screen.getByText('ephemeral'))
+
+    // Should expand definition & examples
+    expect(screen.getByText('英英释义')).toBeInTheDocument()
+    expect(screen.getByText('(adj.) lasting for a markedly brief time')).toBeInTheDocument()
+
+    // Click again to collapse
+    fireEvent.click(screen.getByText('ephemeral'))
+    expect(screen.queryByText('英英释义')).not.toBeInTheDocument()
+  })
+
+  it('toggles expansion when clicking on the blank area of the word card', async () => {
+    render(<WordsView initialView="words" />)
+
+    await waitFor(() => {
+      expect(screen.getByText('ephemeral')).toBeInTheDocument()
+    })
+
+    // Click on the card row container (blank space)
+    const cardRows = screen.getAllByTitle('点击展开释义与例句')
+    fireEvent.click(cardRows[0])
+
+    // Should expand
+    expect(screen.getByText('英英释义')).toBeInTheDocument()
+
+    // Click again on the card row
+    fireEvent.click(cardRows[0])
+    expect(screen.queryByText('英英释义')).not.toBeInTheDocument()
+  })
+
+  it('lemmatizes words when batch importing raw text', async () => {
+    render(<WordsView />)
+
+    await waitFor(() => {
+      expect(screen.getAllByText('批量导入').length).toBeGreaterThan(0)
+    })
+
+    fireEvent.click(screen.getAllByText('批量导入')[0])
+
+    expect(screen.getByRole('heading', { level: 2, name: '批量导入生词' })).toBeInTheDocument()
+    const textarea = screen.getByPlaceholderText(/resilience/)
+    fireEvent.change(textarea, {
+      target: {
+        value: 'collaborating 合作\nstudies 学习\nwent /went/ 过去',
+      },
+    })
+
+    // Check preview
+    expect(screen.getByText(/首词: collaborate → 合作/)).toBeInTheDocument()
+
+    const importBtn = screen.getByRole('button', { name: /立即导入 \(3\)/ })
+    fireEvent.click(importBtn)
+
+    await waitFor(() => {
+      expect(mockCreateWordsBatch).toHaveBeenCalledWith([
+        expect.objectContaining({ word: 'collaborate', translation: '合作' }),
+        expect.objectContaining({ word: 'study', translation: '学习' }),
+        expect.objectContaining({ word: 'go', translation: '过去' }),
+      ])
+    })
+  })
+
+  it('switches to Ebbinghaus smart memory and learning streak analytics view', async () => {
+    render(<WordsView />)
+
+    // Click the analytics tab from Layer 1
     const analyticsTabBtn = screen.getByRole('button', { name: /艾宾浩斯智能记忆与背词统计/ })
     fireEvent.click(analyticsTabBtn)
 
@@ -471,11 +554,7 @@ describe('WordsView', () => {
   it('supports admin vocabulary distribution to other users', async () => {
     render(<WordsView isAdmin={true} />)
 
-    await waitFor(() => {
-      expect(screen.getByText('ephemeral')).toBeInTheDocument()
-    })
-
-    // Admin should see "分发词库" button in top bar
+    // Admin should see unified "分发词库" button in top bar
     const distBtn = screen.getByRole('button', { name: /分发词库/ })
     expect(distBtn).toBeInTheDocument()
     fireEvent.click(distBtn)
@@ -509,20 +588,24 @@ describe('WordsView', () => {
   it('supports admin vocabulary distribution filtered by date group', async () => {
     render(<WordsView isAdmin={true} />)
 
+    // Wait for initial data to load
     await waitFor(() => {
-      expect(screen.getByText('ephemeral')).toBeInTheDocument()
+      expect(screen.getByText('今日背词与复习任务')).toBeInTheDocument()
     })
 
-    // Find date group distribution button "分发该日生词"
-    const distDateBtn = screen.getByRole('button', { name: /分发该日生词/ })
-    expect(distDateBtn).toBeInTheDocument()
-    fireEvent.click(distDateBtn)
+    // Unified "分发词库" button in top bar (only displayed once, no duplicate date group button)
+    const distBtn = screen.getByRole('button', { name: /分发词库/ })
+    expect(distBtn).toBeInTheDocument()
+    fireEvent.click(distBtn)
 
-    // Modal opens in date mode
+    // Modal opens in date mode by default
     await waitFor(() => {
       expect(screen.getByText('管理员词库分发')).toBeInTheDocument()
       expect(screen.getByText('按录入日期')).toBeInTheDocument()
     })
+
+    // Click "按录入日期" button to ensure date mode
+    fireEvent.click(screen.getByRole('button', { name: /按录入日期/ }))
 
     // Click "全选当前" target users
     const selectAllBtn = screen.getByText('全选当前')
@@ -539,6 +622,35 @@ describe('WordsView', () => {
           date_filter: '2026-10-23',
         })
       )
+    })
+  })
+
+  it('drills down from analytics stage to words list with stage filter banner', async () => {
+    render(<WordsView />)
+
+    // Go to analytics view
+    const analyticsTabBtn = screen.getByRole('button', { name: /艾宾浩斯智能记忆与背词统计/ })
+    fireEvent.click(analyticsTabBtn)
+
+    await waitFor(() => {
+      expect(screen.getByText('阶段 1 · 24h首轮稳固')).toBeInTheDocument()
+    })
+
+    // Click on Stage 1 in the 7-stage ladder
+    fireEvent.click(screen.getByText('阶段 1 · 24h首轮稳固'))
+
+    // Should switch to words view (Layer 2) and display the stage filter banner
+    await waitFor(() => {
+      expect(screen.getByText(/当前按艾宾浩斯阶段筛选/)).toBeInTheDocument()
+      expect(screen.getByText(/阶段 1 · 24h首轮稳固/)).toBeInTheDocument()
+      expect(screen.getByText('清除阶段筛选')).toBeInTheDocument()
+    })
+
+    // Click clear stage filter
+    fireEvent.click(screen.getByText('清除阶段筛选'))
+
+    await waitFor(() => {
+      expect(screen.queryByText(/当前按艾宾浩斯阶段筛选/)).not.toBeInTheDocument()
     })
   })
 })

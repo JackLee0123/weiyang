@@ -346,5 +346,32 @@ def test_distribute_vocabulary_by_date(client, admin_headers, register_user):
     assert "未找到任何要分发的生词" in dist_res_empty.json()["detail"]
 
 
+def test_lemmatization_on_upload(client, auth_headers):
+    """测试批量上传和单词录入时，自动将第三人称单数、过去式、过去分词、进行时还原为动词原形。"""
+    batch_payload = {
+        "words": [
+            {"word": "collaborating", "translation": "v. 合作"},
+            {"word": "studies", "translation": "v. 学习"},
+            {"word": "went", "translation": "v. 去"},
+            {"word": "abandoned", "translation": "v. 放弃"},
+            {"word": "taken", "translation": "v. 拿，取"},
+        ]
+    }
+    res = client.post("/api/vocabulary/batch", json=batch_payload, headers=auth_headers)
+    assert res.status_code == 201
+    created_words = [w["word"] for w in res.json()]
+    assert "collaborate" in created_words
+    assert "study" in created_words
+    assert "go" in created_words
+    assert "abandon" in created_words
+    assert "take" in created_words
 
+    # 单词添加时同样自动还原原形
+    single_res = client.post(
+        "/api/vocabulary",
+        json={"word": "crying", "translation": "v. 哭泣"},
+        headers=auth_headers,
+    )
+    assert single_res.status_code == 201
+    assert single_res.json()["word"] == "cry"
 
